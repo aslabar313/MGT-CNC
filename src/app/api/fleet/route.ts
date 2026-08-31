@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 
 // Mock fleet data store providing real-time-ish data for SaaS Dashboard
-export const mockDevices = [
+const mockDevices = [
     {
         deviceId: 'DEV-MGT-ESP32-001',
         machineId: 'MGT-CNC-001',
