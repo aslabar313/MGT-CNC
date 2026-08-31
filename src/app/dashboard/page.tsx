@@ -1,1 +1,160 @@
-﻿import React from 'react'; import { Cpu, Activity, AlertTriangle, Play, Pause, Layers } from 'lucide-react'; export default function DashboardPage() { return ( <div className='p-8 max-w-7xl mx-auto'> <div className='flex justify-between items-center mb-8'> <div> <h1 className='text-3xl font-bold text-slate-100'>Smart Control Dashboard</h1> <p className='text-slate-400 text-sm mt-1'>Monitoring status & telemetri mesin CNC terhubung secara real-time.</p> </div> <div className='flex items-center gap-3'> <span className='flex items-center gap-2 text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-3 py-1.5 rounded-full text-xs font-semibold'> <span className='w-2 h-2 rounded-full bg-emerald-400 animate-pulse'></span> ESP32-S3 Connected (Online) </span> </div> </div> <div className='grid grid-cols-1 md:grid-cols-4 gap-6 mb-8'> <div className='bg-slate-900 border border-slate-800 p-5 rounded-xl'> <div className='text-slate-400 text-xs font-mono uppercase mb-1'>Spindle Speed</div> <div className='text-2xl font-extrabold text-cyan-400'>12,000 <span className='text-sm font-normal text-slate-400'>RPM</span></div> </div> <div className='bg-slate-900 border border-slate-800 p-5 rounded-xl'> <div className='text-slate-400 text-xs font-mono uppercase mb-1'>Feed Rate</div> <div className='text-2xl font-extrabold text-indigo-400'>1,500 <span className='text-sm font-normal text-slate-400'>mm/min</span></div> </div> <div className='bg-slate-900 border border-slate-800 p-5 rounded-xl'> <div className='text-slate-400 text-xs font-mono uppercase mb-1'>Controller Temp</div> <div className='text-2xl font-extrabold text-amber-400'>42.5 <span className='text-sm font-normal text-slate-400'>°C</span></div> </div> <div className='bg-slate-900 border border-slate-800 p-5 rounded-xl'> <div className='text-slate-400 text-xs font-mono uppercase mb-1'>Active Job Progress</div> <div className='text-2xl font-extrabold text-emerald-400'>78.4%</div> </div> </div> <div className='grid grid-cols-1 lg:grid-cols-3 gap-6'> <div className='lg:col-span-2 bg-slate-900 border border-slate-800 p-6 rounded-xl'> <h2 className='text-lg font-semibold mb-4 text-slate-200 flex items-center gap-2'><Activity className='w-5 h-5 text-cyan-400' /> Live Coordinates (DRO)</h2> <div className='grid grid-cols-3 gap-4 font-mono text-center mb-6'> <div className='bg-slate-950 p-4 rounded-lg border border-slate-800'><div className='text-slate-500 text-xs mb-1'>X-AXIS</div><div className='text-3xl font-bold text-cyan-400'>142.850</div></div> <div className='bg-slate-950 p-4 rounded-lg border border-slate-800'><div className='text-slate-500 text-xs mb-1'>Y-AXIS</div><div className='text-3xl font-bold text-cyan-400'>89.310</div></div> <div className='bg-slate-950 p-4 rounded-lg border border-slate-800'><div className='text-slate-500 text-xs mb-1'>Z-AXIS</div><div className='text-3xl font-bold text-cyan-400'>-12.050</div></div> </div> <div className='flex gap-3'> <button className='flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg flex items-center justify-center gap-2 transition-all'><Play className='w-4 h-4' /> Cycle Start</button> <button className='flex-1 py-3 bg-amber-600 hover:bg-amber-500 text-white font-bold rounded-lg flex items-center justify-center gap-2 transition-all'><Pause className='w-4 h-4' /> Feed Hold</button> <button className='px-4 py-3 bg-rose-600 hover:bg-rose-500 text-white font-bold rounded-lg flex items-center justify-center gap-2 transition-all'><AlertTriangle className='w-4 h-4' /> E-STOP</button> </div> </div> <div className='bg-slate-900 border border-slate-800 p-6 rounded-xl'> <h2 className='text-lg font-semibold mb-4 text-slate-200 flex items-center gap-2'><Layers className='w-5 h-5 text-cyan-400' /> System Console Logs</h2> <div className='bg-slate-950 p-4 rounded-lg border border-slate-800 font-mono text-xs text-slate-300 h-48 overflow-y-auto space-y-2'> <div><span className='text-slate-500'>[10:14:02]</span> Connected to ESP32-S3 Node-01</div> <div><span className='text-slate-500'>[10:14:05]</span> G-Code loaded: bracket_v2.gcode</div> <div><span className='text-slate-500'>[10:14:10]</span> M3 S12000 - Spindle ON</div> <div><span className='text-emerald-400'>[10:14:12]</span> AI Feed Rate optimization active (+15% efficiency)</div> </div> </div> </div> </div> ); }
+'use client';
+
+import React, { useState, useEffect } from 'react';
+import { Cpu, Activity, AlertTriangle, Play, Pause, CheckCircle2, XCircle, RefreshCw, ShieldCheck } from 'lucide-react';
+
+export default function DashboardPage() {
+    const [fleetData, setFleetData] = useState<any>(null);
+    const [loading, setLoading] = useState(true);
+
+    const fetchFleet = async () => {
+        setLoading(true);
+        try {
+            const res = await fetch('/api/fleet');
+            const data = await res.json();
+            if (data.success) {
+                setFleetData(data);
+            }
+        } catch (err) {
+            console.error('Failed to fetch fleet:', err);
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    useEffect(() => {
+        fetchFleet();
+        const interval = setInterval(fetchFleet, 10000); // Auto-refresh every 10s (Real-time-ish)
+        return () => clearInterval(interval);
+    }, []);
+
+    return (
+        <div className="p-8 max-w-7xl mx-auto min-h-screen text-slate-100">
+            {/* Top Navigation / Header */}
+            <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-8 gap-4">
+                <div>
+                    <h1 className="text-3xl font-extrabold tracking-tight text-slate-100 flex items-center gap-3">
+                        <Activity className="w-8 h-8 text-cyan-400" /> Machine Fleet Dashboard
+                    </h1>
+                    <p className="text-slate-400 text-sm mt-1">
+                        Visibilitas real-time operasional armada mesin CNC MGT-CNC terhubung.
+                    </p>
+                </div>
+                <div className="flex items-center gap-3">
+                    <button 
+                        onClick={fetchFleet} 
+                        className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-semibold flex items-center gap-2 border border-slate-700 transition-all"
+                    >
+                        <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh Data
+                    </button>
+                    <span className="flex items-center gap-2 text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-3 py-1.5 rounded-full text-xs font-semibold">
+                        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> IoT Fleet Sync Active
+                    </span>
+                </div>
+            </div>
+
+            {/* Metric KPI Cards Banner */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
+                <div className="bg-slate-900 border border-slate-800 p-5 rounded-xl">
+                    <div className="text-slate-400 text-xs font-mono uppercase mb-1">Total Registered Fleet</div>
+                    <div className="text-3xl font-extrabold text-cyan-400">{fleetData?.stats?.totalDevices || 4} <span className="text-sm font-normal text-slate-400">Unit</span></div>
+                </div>
+                <div className="bg-slate-900 border border-slate-800 p-5 rounded-xl">
+                    <div className="text-slate-400 text-xs font-mono uppercase mb-1">Online Connection Status</div>
+                    <div className="text-3xl font-extrabold text-emerald-400">{fleetData?.stats?.onlineDevices || 3} <span className="text-sm font-normal text-slate-400">Online</span></div>
+                </div>
+                <div className="bg-slate-900 border border-slate-800 p-5 rounded-xl">
+                    <div className="text-slate-400 text-xs font-mono uppercase mb-1">Currently Running Jobs</div>
+                    <div className="text-3xl font-extrabold text-indigo-400">{fleetData?.stats?.runningDevices || 1} <span className="text-sm font-normal text-slate-400">Active</span></div>
+                </div>
+                <div className="bg-slate-900 border border-slate-800 p-5 rounded-xl">
+                    <div className="text-slate-400 text-xs font-mono uppercase mb-1">Critical Alarms & Offline</div>
+                    <div className="text-3xl font-extrabold text-rose-400">{fleetData?.stats?.alarmDevices || 2} <span className="text-sm font-normal text-slate-400">Attn Req</span></div>
+                </div>
+            </div>
+
+            {/* Fleet Machines Overview Grid */}
+            <h2 className="text-xl font-bold mb-4 text-slate-200 flex items-center gap-2">
+                <Cpu className="w-5 h-5 text-cyan-400" /> Active CNC Machines Overview
+            </h2>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-2 gap-6 mb-8">
+                {fleetData?.devices?.map((dev: any) => (
+                    <div 
+                        key={dev.deviceId} 
+                        className={`bg-slate-900 border rounded-xl p-6 transition-all relative ${
+                            dev.machineState === 'ALARM' || dev.status === 'OFFLINE'
+                                ? 'border-rose-500/40 shadow-lg shadow-rose-950/20'
+                                : 'border-slate-800 hover:border-slate-700'
+                        }`}
+                    >
+                        <div className="flex justify-between items-start mb-4">
+                            <div>
+                                <div className="flex items-center gap-2">
+                                    <h3 className="text-lg font-bold text-slate-100">{dev.machineId}</h3>
+                                    <span className="text-xs px-2 py-0.5 rounded font-mono bg-slate-800 text-slate-400 border border-slate-700">
+                                        {dev.deviceId}
+                                    </span>
+                                </div>
+                                <p className="text-xs text-slate-400 mt-0.5">{dev.profileName}</p>
+                            </div>
+                            <div className="flex flex-col items-end gap-1">
+                                <span className={`px-2.5 py-1 rounded-full text-xs font-bold flex items-center gap-1.5 ${
+                                    dev.status === 'ONLINE'
+                                        ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
+                                        : 'bg-rose-500/10 text-rose-400 border border-rose-500/30'
+                                }`}>
+                                    <span className={`w-2 h-2 rounded-full ${dev.status === 'ONLINE' ? 'bg-emerald-400' : 'bg-rose-400'}`}></span>
+                                    {dev.status}
+                                </span>
+                            </div>
+                        </div>
+
+                        {/* State & Progress Section */}
+                        <div className="bg-slate-950 p-4 rounded-lg border border-slate-800/80 mb-4 space-y-3">
+                            <div className="flex justify-between items-center text-xs">
+                                <span className="text-slate-400">Operational State:</span>
+                                <span className={`font-bold px-2 py-0.5 rounded ${
+                                    dev.machineState === 'RUNNING' ? 'bg-indigo-500/20 text-indigo-300' :
+                                    dev.machineState === 'ALARM' ? 'bg-rose-500/20 text-rose-300 animate-pulse' :
+                                    dev.machineState === 'IDLE' ? 'bg-slate-800 text-slate-300' : 'bg-slate-800 text-slate-400'
+                                }`}>
+                                    {dev.machineState}
+                                </span>
+                            </div>
+
+                            {dev.machineState === 'RUNNING' && (
+                                <div>
+                                    <div className="flex justify-between text-xs mb-1">
+                                        <span className="text-slate-400">Current Job: <strong className="text-slate-200">{dev.currentJob}</strong></span>
+                                        <span className="text-cyan-400 font-mono font-bold">{dev.progressPercent}%</span>
+                                    </div>
+                                    <div className="w-full bg-slate-800 h-2 rounded-full overflow-hidden">
+                                        <div className="bg-gradient-to-r from-cyan-500 to-indigo-500 h-full transition-all duration-500" style={{ width: `${dev.progressPercent}%` }}></div>
+                                    </div>
+                                </div>
+                            )}
+
+                            {dev.machineState === 'ALARM' && (
+                                <div className="text-xs text-rose-400 bg-rose-950/40 p-2 rounded border border-rose-900 flex items-center gap-2">
+                                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                                    <span>CRITICAL ALARM: Hard Limit / Emergency Override Active!</span>
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Health & Telemetry Metrics */}
+                        <div className="flex justify-between items-center text-xs text-slate-400">
+                            <div>
+                                Health Score: <strong className={dev.healthScore >= 80 ? 'text-emerald-400' : dev.healthScore >= 50 ? 'text-amber-400' : 'text-rose-400'}>{dev.healthScore}% ({dev.healthCategory})</strong>
+                            </div>
+                            <div>
+                                Uptime: <span className="font-mono text-slate-300">{Math.floor(dev.uptimeSeconds / 3600)}h {Math.floor((dev.uptimeSeconds % 3600) / 60)}m</span>
+                            </div>
+                        </div>
+                    </div>
+                ))}
+            </div>
+        </div>
+    );
+}
