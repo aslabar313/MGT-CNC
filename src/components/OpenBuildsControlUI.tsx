@@ -5,7 +5,7 @@ import {
     Play, Pause, Square, Upload, RotateCcw, Home, Lock, Unlock, 
     Compass, Terminal, Code2, Plus, Trash2, Cpu, Zap, AlertOctagon, 
     CheckCircle2, RefreshCw, Settings, Sliders, LayoutDashboard, Layers, FileCode,
-    ZoomIn, ZoomOut, Maximize2, Gauge, Activity, Download, Copy, Check, ShieldCheck, Sparkles, Key
+    ZoomIn, ZoomOut, Maximize2, Minimize2, Gauge, Activity, Download, Copy, Check, ShieldCheck, Sparkles, Move
 } from 'lucide-react';
 import DeviceRegisterWizard from './DeviceRegisterWizard';
 
@@ -50,134 +50,110 @@ export default function OpenBuildsControlUI() {
     const [copied, setCopied] = useState(false);
     const [savedNotice, setSavedNotice] = useState(false);
 
-    // Auto-generate Arduino IDE Code string dynamically from regForm inputs
+    // Auto-generate Arduino IDE Code string
     const generatedArduinoCode = `/*
- * MGT-CNC Smart Machine Firmware v1.0.0 (Auto-Generated)
- * -------------------------------------------------------------
- * Target Hardware : ESP32 / ESP32-S3 Board
- * Device ID       : ${regForm.deviceId}
+ * MGT-CNC Smart Machine Firmware v2.0.0 (Production Dual-Core Architecture)
+ * Target Hardware : ESP32-S3 Board (FreeRTOS Dual-Core Enabled)
+ * Target Device ID: ${regForm.deviceId}
  * Machine Name    : ${regForm.machineName}
- * Profile         : ${regForm.machineProfile} (${regForm.category})
- * Controller Type : ${regForm.controllerType} @ ${regForm.baudRate} baud
- * Generated At    : ${new Date().toISOString()}
- * -------------------------------------------------------------
- * PETUNJUK COMPILATION ARDUINO IDE:
- * 1. Buka Arduino IDE -> Install ESP32 Board Package.
- * 2. Select Board: "ESP32 Dev Module" / "ESP32S3 Dev Module".
- * 3. Pilih Port COM USB Controller ESP32 -> Klik Upload.
+ * Controller      : ${regForm.controllerType} @ ${regForm.baudRate} baud
  */
 
+#include <Arduino.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <HardwareSerial.h>
 #include <ArduinoJson.h>
 
-// --- HARDWARE CONFIGURATION & IDENTIFICATION ---
 const char* DEVICE_ID       = "${regForm.deviceId}";
 const char* MACHINE_NAME    = "${regForm.machineName}";
-const char* MACHINE_PROFILE = "${regForm.machineProfile}";
 const char* DEVICE_TOKEN    = "${deviceToken}";
 const char* API_BASE_URL    = "${regForm.apiEndpoint}";
 
-// --- NETWORK CONFIGURATION ---
-const char* WIFI_SSID     = "${regForm.wifiSsid}";
-const char* WIFI_PASSWORD = "${regForm.wifiPassword}";
+#define GRBL_UART_NUM     1
+#define GRBL_TX_PIN       43
+#define GRBL_RX_PIN       44
+#define GRBL_BAUD_RATE    ${regForm.baudRate}
+#define HARDWARE_ESTOP_PIN 4
 
-// --- MOTION CONTROLLER HARDWARE PINOUT (ESP32 UART2) ---
-#define GRBL_RX_PIN 16
-#define GRBL_TX_PIN 17
-#define GRBL_BAUD   ${regForm.baudRate}
-#define STATUS_LED  2
+enum class MachineState { IDLE, RUNNING, PAUSED, ALARM, E_STOP_ACTIVE };
+volatile MachineState g_currentMachineState = MachineState::IDLE;
 
-// --- STEPPER MOTOR RESOLUTION CALIBRATION ---
-const float STEPS_PER_MM_X = ${regForm.stepX}.0;
-const float STEPS_PER_MM_Y = ${regForm.stepY}.0;
-const float STEPS_PER_MM_Z = ${regForm.stepZ}.0;
+HardwareSerial SerialGrbl(GRBL_UART_NUM);
 
-HardwareSerial SerialGrbl(2);
-unsigned long lastHeartbeat = 0;
-const unsigned long HEARTBEAT_INTERVAL = 10000; // 10 Detik
+void IRAM_ATTR handleHardwareESTOP_ISR() {
+    g_currentMachineState = MachineState::E_STOP_ACTIVE;
+    SerialGrbl.write('!');
+    SerialGrbl.write(0x18);
+}
+
+void TaskCNCControl(void *pvParameters) {
+    SerialGrbl.begin(GRBL_BAUD_RATE, SERIAL_8N1, GRBL_RX_PIN, GRBL_TX_PIN);
+    pinMode(HARDWARE_ESTOP_PIN, INPUT_PULLUP);
+    attachInterrupt(digitalPinToInterrupt(HARDWARE_ESTOP_PIN), handleHardwareESTOP_ISR, FALLING);
+
+    char rxBuffer[256];
+    size_t rxIndex = 0;
+
+    for (;;) {
+        if (g_currentMachineState == MachineState::E_STOP_ACTIVE) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        while (SerialGrbl.available() > 0) {
+            char c = SerialGrbl.read();
+            if (c == '\\n' || c == '\\r') {
+                if (rxIndex > 0) {
+                    rxBuffer[rxIndex] = '\\0';
+                    if (rxBuffer[0] == '<') {
+                        if (strstr(rxBuffer, "Idle")) g_currentMachineState = MachineState::IDLE;
+                        else if (strstr(rxBuffer, "Run")) g_currentMachineState = MachineState::RUNNING;
+                        else if (strstr(rxBuffer, "Hold")) g_currentMachineState = MachineState::PAUSED;
+                        else if (strstr(rxBuffer, "Alarm")) g_currentMachineState = MachineState::ALARM;
+                    }
+                    rxIndex = 0;
+                }
+            } else if (rxIndex < sizeof(rxBuffer) - 1) {
+                rxBuffer[rxIndex++] = c;
+            }
+        }
+
+        while (Serial.available() > 0) {
+            SerialGrbl.write(Serial.read());
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+void TaskNetworkTelemetry(void *pvParameters) {
+    unsigned long lastHeartbeat = 0;
+    for (;;) {
+        if (WiFi.status() == WL_CONNECTED && millis() - lastHeartbeat > 10000) {
+            lastHeartbeat = millis();
+            HTTPClient http;
+            http.begin(String(API_BASE_URL) + "/device/heartbeat");
+            http.addHeader("Content-Type", "application/json");
+            http.POST("{\"deviceId\":\"" + String(DEVICE_ID) + "\",\"uptime\":" + String(millis()/1000) + "}");
+            http.end();
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
 
 void setup() {
-  Serial.begin(115200);
-  SerialGrbl.begin(GRBL_BAUD, SERIAL_8N1, GRBL_RX_PIN, GRBL_TX_PIN);
-  pinMode(STATUS_LED, OUTPUT);
-  digitalWrite(STATUS_LED, LOW);
-
-  Serial.println("\\n==========================================");
-  Serial.println("   MGT-CNC SMART CONTROLLER FIRMWARE");
-  Serial.print("   Device ID : "); Serial.println(DEVICE_ID);
-  Serial.print("   Machine   : "); Serial.println(MACHINE_NAME);
-  Serial.println("==========================================");
-
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print("Connecting to WiFi");
-  
-  int timeout = 0;
-  while (WiFi.status() != WL_CONNECTED && timeout < 20) {
-    delay(500);
-    Serial.print(".");
-    timeout++;
-  }
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("\\n[WiFi] Connected! IP: " + WiFi.localIP().toString());
-    digitalWrite(STATUS_LED, HIGH);
-    registerDeviceWithCloud();
-  } else {
-    Serial.println("\\n[WiFi] Connection Failed. Running in Offline Proxy Mode.");
-  }
+    Serial.begin(115200);
+    xTaskCreatePinnedToCore(TaskCNCControl, "TaskCNC", 8192, NULL, 5, NULL, 1);
+    xTaskCreatePinnedToCore(TaskNetworkTelemetry, "TaskNet", 8192, NULL, 1, NULL, 0);
 }
 
 void loop() {
-  // Pass-through Serial Terminal proxy ke Controller GRBL
-  while (Serial.available()) SerialGrbl.write(Serial.read());
-  while (SerialGrbl.available()) Serial.write(SerialGrbl.read());
-
-  // Cloud Telemetry Heartbeat ke Server SaaS MGT-CNC
-  if (WiFi.status() == WL_CONNECTED && (millis() - lastHeartbeat > HEARTBEAT_INTERVAL)) {
-    lastHeartbeat = millis();
-    sendTelemetryHeartbeat();
-  }
-}
-
-void registerDeviceWithCloud() {
-  HTTPClient http;
-  http.begin(String(API_BASE_URL) + "/device/register");
-  http.addHeader("Content-Type", "application/json");
-
-  StaticJsonDocument<256> doc;
-  doc["deviceId"] = DEVICE_ID;
-  doc["machineId"] = MACHINE_NAME;
-  doc["deviceToken"] = DEVICE_TOKEN;
-  doc["firmwareVersion"] = "1.0.0-ino";
-
-  String jsonBody;
-  serializeJson(doc, jsonBody);
-  http.POST(jsonBody);
-  http.end();
-}
-
-void sendTelemetryHeartbeat() {
-  HTTPClient http;
-  http.begin(String(API_BASE_URL) + "/device/heartbeat");
-  http.addHeader("Content-Type", "application/json");
-
-  StaticJsonDocument<256> doc;
-  doc["deviceId"] = DEVICE_ID;
-  doc["uptimeSeconds"] = millis() / 1000;
-  doc["heapFreeBytes"] = ESP.getFreeHeap();
-  doc["rssiDbm"] = WiFi.RSSI();
-
-  String jsonBody;
-  serializeJson(doc, jsonBody);
-  http.POST(jsonBody);
-  http.end();
+    vTaskDelete(NULL);
 }
 `;
 
-    // Machine Calibration & Settings State
+    // Machine Calibration State
     const [machineSettings, setMachineSettings] = useState({
         stepX: 400,
         stepY: 400,
@@ -221,8 +197,13 @@ void sendTelemetryHeartbeat() {
     const [isPaused, setIsPaused] = useState<boolean>(false);
     const [feedOverride, setFeedOverride] = useState<number>(100);
 
-    // Canvas Zoom & Pan
+    // Visualizer Expansion & Pan States
+    const [isCanvasExpanded, setIsCanvasExpanded] = useState<boolean>(false);
     const [zoomLevel, setZoomLevel] = useState<number>(1.0);
+    const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+    const [isDragging, setIsDragging] = useState<boolean>(false);
+    const [dragStart, setDragStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+    const [mouseCoords, setMouseCoords] = useState<{ x: number; y: number } | null>(null);
 
     // Console Logs
     const [logs, setLogs] = useState<Array<{ text: string; type: 'cmd' | 'resp' | 'sys' | 'err' }>>([
@@ -269,7 +250,7 @@ void sendTelemetryHeartbeat() {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const terminalScrollRef = useRef<HTMLDivElement | null>(null);
 
-    // Add log entry and auto scroll
+    // Add log entry
     const addLog = (text: string, type: 'cmd' | 'resp' | 'sys' | 'err' = 'sys') => {
         setLogs(prev => [...prev.slice(-200), { text, type }]);
     };
@@ -322,7 +303,7 @@ void sendTelemetryHeartbeat() {
         setCommandInput('');
     };
 
-    // Handle G-code file upload & auto-calculate bounding box
+    // Handle G-code file upload
     const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
         if (!file) return;
@@ -354,13 +335,14 @@ void sendTelemetryHeartbeat() {
             });
             setCurrentLineIndex(0);
             setZoomLevel(1.0);
+            setPanOffset({ x: 0, y: 0 });
             addLog(`Loaded G-Code file: ${file.name} (${lines.length} lines)`, 'sys');
             addLog(`G-Code Work Bounds: X[${minX.toFixed(1)} to ${maxX.toFixed(1)}], Y[${minY.toFixed(1)} to ${maxY.toFixed(1)}]`, 'sys');
         };
         reader.readAsText(file);
     };
 
-    // Dynamic Speed Execution Loop (Using Feed Override)
+    // Dynamic Speed Execution Loop (Feed Override Enabled)
     useEffect(() => {
         let interval: any = null;
         if (isRunning && !isPaused && gcodeFile && currentLineIndex < gcodeFile.lines.length) {
@@ -396,7 +378,43 @@ void sendTelemetryHeartbeat() {
         return () => clearInterval(interval);
     }, [isRunning, isPaused, gcodeFile, currentLineIndex, feedOverride]);
 
-    // Canvas 2D Toolpath Visualizer Render with Auto-Center and Auto-Scale
+    // Canvas Mouse Drag & Pan Event Handlers
+    const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+        setIsDragging(true);
+        setDragStart({ x: e.clientX - panOffset.x, y: e.clientY - panOffset.y });
+    };
+
+    const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+
+        if (isDragging) {
+            setPanOffset({
+                x: e.clientX - dragStart.x,
+                y: e.clientY - dragStart.y
+            });
+        }
+
+        // Calculate workspace coordinates under cursor
+        const width = canvas.width;
+        const height = canvas.height;
+        const offsetX = (width / 2) + panOffset.x;
+        const offsetY = (height / 2) + panOffset.y;
+        const scale = 2.5 * zoomLevel;
+
+        const workX = (mx - offsetX) / scale;
+        const workY = (offsetY - my) / scale;
+        setMouseCoords({ x: workX, y: workY });
+    };
+
+    const handleMouseUp = () => {
+        setIsDragging(false);
+    };
+
+    // Canvas 2D Toolpath Visualizer Render with High Resolution & Pan Offset
     useEffect(() => {
         if (activeTab !== 'control') return;
         const canvas = canvasRef.current;
@@ -404,61 +422,66 @@ void sendTelemetryHeartbeat() {
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
 
-        const width = canvas.clientWidth || 600;
-        const height = canvas.clientHeight || 320;
+        const width = canvas.clientWidth || 800;
+        const height = canvas.clientHeight || 450;
         if (canvas.width !== width || canvas.height !== height) {
             canvas.width = width;
             canvas.height = height;
         }
 
-        ctx.fillStyle = '#090D16';
+        ctx.fillStyle = '#070B12';
         ctx.fillRect(0, 0, width, height);
 
-        ctx.strokeStyle = '#151D2A';
+        // Draw grid
+        ctx.strokeStyle = '#141E2E';
         ctx.lineWidth = 1;
-        const gridSize = 30 * zoomLevel;
-        for (let x = 0; x < width; x += gridSize) {
+        const gridSize = 40 * zoomLevel;
+        for (let x = (panOffset.x % gridSize); x < width; x += gridSize) {
             ctx.beginPath();
             ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke();
         }
-        for (let y = 0; y < height; y += gridSize) {
+        for (let y = (panOffset.y % gridSize); y < height; y += gridSize) {
             ctx.beginPath();
             ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke();
         }
 
-        let scale = 1.8 * zoomLevel;
-        let offsetX = width / 2;
-        let offsetY = height / 2;
+        let scale = 2.2 * zoomLevel;
+        let offsetX = (width / 2) + panOffset.x;
+        let offsetY = (height / 2) + panOffset.y;
 
         if (gcodeFile && gcodeFile.bounds) {
             const { minX, maxX, minY, maxY } = gcodeFile.bounds;
             const spanX = Math.max(10, maxX - minX);
             const spanY = Math.max(10, maxY - minY);
             
-            const fitScaleX = (width * 0.75) / spanX;
-            const fitScaleY = (height * 0.75) / spanY;
+            const fitScaleX = (width * 0.8) / spanX;
+            const fitScaleY = (height * 0.8) / spanY;
             scale = Math.min(fitScaleX, fitScaleY) * zoomLevel;
 
             const centerX = (minX + maxX) / 2;
             const centerY = (minY + maxY) / 2;
-            offsetX = (width / 2) - (centerX * scale);
-            offsetY = (height / 2) + (centerY * scale);
+            if (panOffset.x === 0 && panOffset.y === 0) {
+                offsetX = (width / 2) - (centerX * scale);
+                offsetY = (height / 2) + (centerY * scale);
+            }
         }
 
+        // Draw Origin (0,0) axes lines
         ctx.strokeStyle = '#334155';
         ctx.lineWidth = 1.5;
         ctx.beginPath();
-        ctx.moveTo(offsetX - 25, offsetY); ctx.lineTo(offsetX + 25, offsetY);
-        ctx.moveTo(offsetX, offsetY - 25); ctx.lineTo(offsetX, offsetY + 25);
+        ctx.moveTo(offsetX - 35, offsetY); ctx.lineTo(offsetX + 35, offsetY);
+        ctx.moveTo(offsetX, offsetY - 35); ctx.lineTo(offsetX, offsetY + 35);
         ctx.stroke();
 
-        ctx.fillStyle = '#64748B';
-        ctx.font = '10px monospace';
-        ctx.fillText('(0,0)', offsetX + 4, offsetY - 4);
+        ctx.fillStyle = '#94A3B8';
+        ctx.font = '11px monospace';
+        ctx.fillText('(0,0) WORK ORIGIN', offsetX + 6, offsetY - 6);
 
+        // Render Toolpath Lines if file loaded
         if (gcodeFile && gcodeFile.lines.length > 0) {
             ctx.strokeStyle = '#06B6D4';
-            ctx.lineWidth = 1.5;
+            ctx.lineWidth = 2;
             ctx.beginPath();
 
             let currX = offsetX;
@@ -474,25 +497,27 @@ void sendTelemetryHeartbeat() {
             });
             ctx.stroke();
 
+            // Render current active tool cursor
             const toolCanvasX = offsetX + (coords.workX * scale);
             const toolCanvasY = offsetY - (coords.workY * scale);
 
+            // Active Tool Glow Indicator
             ctx.fillStyle = '#F59E0B';
             ctx.beginPath();
-            ctx.arc(toolCanvasX, toolCanvasY, 7, 0, Math.PI * 2);
+            ctx.arc(toolCanvasX, toolCanvasY, 8, 0, Math.PI * 2);
             ctx.fill();
             ctx.strokeStyle = '#FFFFFF';
-            ctx.lineWidth = 2;
+            ctx.lineWidth = 2.5;
             ctx.stroke();
         } else {
             const toolCanvasX = offsetX + (coords.workX * scale);
             const toolCanvasY = offsetY - (coords.workY * scale);
             ctx.fillStyle = '#06B6D4';
             ctx.beginPath();
-            ctx.arc(toolCanvasX, toolCanvasY, 6, 0, Math.PI * 2);
+            ctx.arc(toolCanvasX, toolCanvasY, 7, 0, Math.PI * 2);
             ctx.fill();
         }
-    }, [gcodeFile, coords, activeTab, zoomLevel]);
+    }, [gcodeFile, coords, activeTab, zoomLevel, panOffset]);
 
     // Execute Custom JavaScript Macro
     const executeMacro = (macro: Macro) => {
@@ -552,14 +577,12 @@ void sendTelemetryHeartbeat() {
         setNewMacroCode('');
     };
 
-    // Copy Arduino Code to Clipboard
     const copyArduinoCode = () => {
         navigator.clipboard.writeText(generatedArduinoCode);
         setCopied(true);
         setTimeout(() => setCopied(false), 2000);
     };
 
-    // Download .INO File
     const downloadInoFile = () => {
         const element = document.createElement('a');
         const file = new Blob([generatedArduinoCode], { type: 'text/plain' });
@@ -570,7 +593,6 @@ void sendTelemetryHeartbeat() {
         document.body.removeChild(element);
     };
 
-    // Submit Registration & Connect Machine
     const handleRegisterSubmit = (e: React.FormEvent) => {
         e.preventDefault();
         setConnectedDevice({
@@ -640,7 +662,7 @@ void sendTelemetryHeartbeat() {
                         onClick={() => setActiveTab('control')}
                         className={`px-3.5 py-1.5 rounded-lg flex items-center gap-2 transition-all ${activeTab === 'control' ? 'bg-cyan-500 text-slate-950 font-bold shadow-md shadow-cyan-500/20' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'}`}
                     >
-                        <Compass className="w-4 h-4" /> Control & Jogging
+                        <Compass className="w-4 h-4" /> Control & Visualizer
                     </button>
                     <button
                         onClick={() => setActiveTab('gcode')}
@@ -655,7 +677,6 @@ void sendTelemetryHeartbeat() {
                         <Code2 className="w-4 h-4" /> JavaScript Macros ({macros.length})
                     </button>
 
-                    {/* DEDICATED MACHINE REGISTRATION & AUTO-FIRMWARE GENERATOR TAB */}
                     <button
                         onClick={() => setActiveTab('firmware')}
                         className={`px-3.5 py-1.5 rounded-lg flex items-center gap-2 transition-all ${activeTab === 'firmware' ? 'bg-gradient-to-r from-cyan-500 to-indigo-600 text-slate-950 font-extrabold shadow-md shadow-cyan-500/20' : 'text-cyan-400 hover:bg-slate-800/80 border border-cyan-500/30'}`}
@@ -681,23 +702,28 @@ void sendTelemetryHeartbeat() {
                 </div>
             </nav>
 
-            {/* TAB CONTENT 1: CONTROL & JOGGING */}
+            {/* TAB CONTENT 1: CONTROL & EXPANDED 2D VISUALIZER (Main 8-Col / 4-Col Layout) */}
             {activeTab === 'control' && (
                 <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 overflow-hidden">
-                    <div className="lg:col-span-7 flex flex-col gap-3 h-full overflow-hidden">
+
+                    {/* LEFT PANEL: EXPANDED 2D TOOLPATH VISUALIZER WORKSPACE (8 COLS FOR WIDER CANVAS) */}
+                    <div className={`${isCanvasExpanded ? 'fixed inset-0 z-50 p-6 bg-[#070B12] flex flex-col' : 'lg:col-span-8 flex flex-col gap-3 h-full overflow-hidden'}`}>
+
+                        {/* Top Action Bar: Open G-Code File & Execution Buttons */}
                         <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 flex flex-wrap justify-between items-center gap-2 shrink-0">
                             <div className="flex items-center gap-2">
-                                <label className="px-3.5 py-1.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs rounded-lg cursor-pointer flex items-center gap-2 transition-all shadow-md shadow-cyan-500/20">
+                                <label className="px-4 py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs rounded-lg cursor-pointer flex items-center gap-2 transition-all shadow-md shadow-cyan-500/20">
                                     <Upload className="w-4 h-4" /> Buka File G-Code
                                     <input type="file" accept=".gcode,.nc,.tap,.txt" onChange={handleFileUpload} className="hidden" />
                                 </label>
                                 {gcodeFile && (
-                                    <span className="text-xs font-mono text-slate-300 bg-slate-900 border border-slate-800 px-3 py-1 rounded-lg truncate max-w-[180px]">
+                                    <span className="text-xs font-mono text-slate-300 bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-lg truncate max-w-[220px]">
                                         {gcodeFile.name}
                                     </span>
                                 )}
                             </div>
 
+                            {/* Play / Pause / Stop Controls */}
                             <div className="flex items-center gap-2">
                                 {!isRunning ? (
                                     <button
@@ -709,7 +735,7 @@ void sendTelemetryHeartbeat() {
                                             setConnectedDevice(d => ({ ...d, status: 'RUNNING' }));
                                             addLog(`Starting Job: ${gcodeFile.name}`, 'sys');
                                         }}
-                                        className="px-4 py-1.5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-extrabold text-xs rounded-lg flex items-center gap-1.5 shadow-md shadow-emerald-500/20 uppercase transition-all"
+                                        className="px-5 py-2 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-extrabold text-xs rounded-lg flex items-center gap-1.5 shadow-md shadow-emerald-500/20 uppercase transition-all"
                                     >
                                         <Play className="w-4 h-4 fill-slate-950" /> Run Job
                                     </button>
@@ -720,7 +746,7 @@ void sendTelemetryHeartbeat() {
                                             setConnectedDevice(d => ({ ...d, status: !isPaused ? 'PAUSED' : 'RUNNING' }));
                                             addLog(isPaused ? 'Job Resumed' : 'Job Paused', 'sys');
                                         }}
-                                        className="px-4 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg flex items-center gap-1.5 uppercase transition-all"
+                                        className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg flex items-center gap-1.5 uppercase transition-all"
                                     >
                                         <Pause className="w-4 h-4 fill-slate-950" /> {isPaused ? 'Resume' : 'Pause'}
                                     </button>
@@ -734,75 +760,113 @@ void sendTelemetryHeartbeat() {
                                         setConnectedDevice(d => ({ ...d, status: 'IDLE' }));
                                         addLog('Job Aborted by Operator.', 'err');
                                     }}
-                                    className="px-3.5 py-1.5 bg-slate-800 hover:bg-rose-950 text-rose-400 disabled:opacity-50 border border-slate-700 hover:border-rose-800 font-bold text-xs rounded-lg flex items-center gap-1.5 uppercase transition-all"
+                                    className="px-4 py-2 bg-slate-800 hover:bg-rose-950 text-rose-400 disabled:opacity-50 border border-slate-700 hover:border-rose-800 font-bold text-xs rounded-lg flex items-center gap-1.5 uppercase transition-all"
                                 >
                                     <Square className="w-4 h-4 fill-rose-400" /> Abort
                                 </button>
                             </div>
                         </div>
 
+                        {/* Active Job Progress Banner */}
                         {gcodeFile && (
                             <div className="bg-slate-950 border border-cyan-500/30 rounded-xl p-2.5 px-4 flex items-center justify-between shrink-0">
                                 <div className="flex items-center gap-3">
-                                    <div className={`p-1.5 rounded-lg ${isRunning ? 'bg-indigo-500/20 text-indigo-400 animate-pulse' : 'bg-slate-800 text-slate-400'}`}>
+                                    <div className={`p-2 rounded-lg ${isRunning ? 'bg-indigo-500/20 text-indigo-400 animate-pulse' : 'bg-slate-800 text-slate-400'}`}>
                                         <Activity className="w-4 h-4" />
                                     </div>
                                     <div>
                                         <div className="text-xs font-bold text-slate-200 flex items-center gap-2">
-                                            <span>Progression: <span className="font-mono text-cyan-400">{Math.round((currentLineIndex / gcodeFile.lines.length) * 100)}%</span></span>
+                                            <span>Progress: <span className="font-mono text-cyan-400">{Math.round((currentLineIndex / gcodeFile.lines.length) * 100)}%</span></span>
                                             <span className="text-slate-500">|</span>
-                                            <span className="text-slate-400 font-mono text-[11px]">Line {currentLineIndex + 1} / {gcodeFile.lines.length}</span>
+                                            <span className="text-slate-400 font-mono text-[11px]">Baris {currentLineIndex + 1} / {gcodeFile.lines.length}</span>
                                         </div>
-                                        <p className="text-[11px] font-mono text-cyan-300/80 truncate max-w-[280px]">
+                                        <p className="text-[11px] font-mono text-cyan-300/90 truncate max-w-[380px]">
                                             {gcodeFile.lines[currentLineIndex] || 'G-Code Ready'}
                                         </p>
                                     </div>
                                 </div>
 
                                 <div className="flex items-center gap-2">
-                                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">
-                                        Speed: {feedOverride}%
+                                    <span className="text-[11px] font-mono font-bold px-3 py-1 rounded bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">
+                                        Speed Override: {feedOverride}%
                                     </span>
                                 </div>
                             </div>
                         )}
 
-                        <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 flex flex-col flex-1 relative overflow-hidden">
-                            <div className="flex justify-between items-center mb-1.5 shrink-0">
-                                <span className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                                    <Compass className="w-3.5 h-3.5 text-cyan-400" /> 2D Toolpath Visualizer Preview
-                                </span>
-                                <div className="flex items-center gap-1.5">
-                                    <button onClick={() => setZoomLevel(z => Math.max(0.5, z - 0.25))} className="p-1 bg-slate-900 hover:bg-slate-800 rounded text-slate-300">
-                                        <ZoomOut className="w-3.5 h-3.5" />
-                                    </button>
-                                    <span className="text-[10px] font-mono text-slate-400 w-10 text-center">{Math.round(zoomLevel * 100)}%</span>
-                                    <button onClick={() => setZoomLevel(z => Math.min(3.0, z + 0.25))} className="p-1 bg-slate-900 hover:bg-slate-800 rounded text-slate-300">
-                                        <ZoomIn className="w-3.5 h-3.5" />
-                                    </button>
-                                    <button onClick={() => setZoomLevel(1.0)} className="p-1 bg-slate-900 hover:bg-slate-800 rounded text-cyan-400 ml-1">
-                                        <Maximize2 className="w-3.5 h-3.5" />
+                        {/* HIGH-SPACE 2D TOOLPATH VISUALIZER CANVAS */}
+                        <div className="bg-[#121824] border border-slate-800 rounded-xl p-3.5 flex flex-col flex-1 relative overflow-hidden shadow-2xl">
+                            
+                            {/* Visualizer Canvas Top Header Controls */}
+                            <div className="flex justify-between items-center mb-2 shrink-0">
+                                <div className="flex items-center gap-3">
+                                    <span className="text-xs font-extrabold text-cyan-400 uppercase tracking-wider flex items-center gap-1.5">
+                                        <Compass className="w-4 h-4 text-cyan-400" /> 2D Toolpath Visualizer (Space Luas & Expanded View)
+                                    </span>
+                                    {mouseCoords && (
+                                        <span className="text-[11px] font-mono text-slate-400 bg-slate-950 px-2.5 py-0.5 rounded border border-slate-800">
+                                            Cursor: X: <strong className="text-cyan-300">{mouseCoords.x.toFixed(1)}</strong> mm | Y: <strong className="text-emerald-300">{mouseCoords.y.toFixed(1)}</strong> mm
+                                        </span>
+                                    )}
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                    <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 p-1 rounded-lg">
+                                        <button onClick={() => setZoomLevel(z => Math.max(0.5, z - 0.25))} className="p-1 hover:bg-slate-800 rounded text-slate-300" title="Zoom Out">
+                                            <ZoomOut className="w-4 h-4" />
+                                        </button>
+                                        <span className="text-xs font-mono text-cyan-400 w-12 text-center font-bold">{Math.round(zoomLevel * 100)}%</span>
+                                        <button onClick={() => setZoomLevel(z => Math.min(4.0, z + 0.25))} className="p-1 hover:bg-slate-800 rounded text-slate-300" title="Zoom In">
+                                            <ZoomIn className="w-4 h-4" />
+                                        </button>
+                                        <button 
+                                            onClick={() => { setZoomLevel(1.0); setPanOffset({ x: 0, y: 0 }); }} 
+                                            className="p-1 hover:bg-slate-800 rounded text-cyan-400 ml-1" 
+                                            title="Reset Pan & Zoom"
+                                        >
+                                            <RotateCcw className="w-3.5 h-3.5" />
+                                        </button>
+                                    </div>
+
+                                    {/* Dedicated FULLSCREEN / EXPAND SPACE BUTTON */}
+                                    <button
+                                        onClick={() => setIsCanvasExpanded(!isCanvasExpanded)}
+                                        className={`px-3 py-1.5 rounded-lg font-extrabold text-xs flex items-center gap-1.5 transition-all ${isCanvasExpanded ? 'bg-rose-600 text-white' : 'bg-cyan-500 hover:bg-cyan-400 text-slate-950 shadow-md shadow-cyan-500/20'}`}
+                                    >
+                                        {isCanvasExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                                        {isCanvasExpanded ? 'Kecilkan View' : '🔍 Perluas Space Canvas'}
                                     </button>
                                 </div>
                             </div>
 
-                            <div className="flex-1 w-full relative min-h-[220px]">
+                            {/* Canvas Container: High Height (Min 340px up to 550px) */}
+                            <div className="flex-1 w-full relative min-h-[340px] cursor-grab active:cursor-grabbing">
                                 <canvas
                                     ref={canvasRef}
-                                    className="w-full h-full absolute inset-0 rounded-lg bg-[#090D16] border border-slate-900"
+                                    onMouseDown={handleMouseDown}
+                                    onMouseMove={handleMouseMove}
+                                    onMouseUp={handleMouseUp}
+                                    onMouseLeave={handleMouseUp}
+                                    className="w-full h-full absolute inset-0 rounded-xl bg-[#070B12] border border-slate-900"
                                 />
+
+                                {/* Pan Hint Overlay */}
+                                <div className="absolute bottom-3 left-3 pointer-events-none bg-slate-950/80 border border-slate-800/80 backdrop-blur px-2.5 py-1 rounded-lg text-[10px] font-mono text-slate-400 flex items-center gap-1.5">
+                                    <Move className="w-3 h-3 text-cyan-400" /> Click & Drag mouse untuk Pan pergeseran tampilan
+                                </div>
                             </div>
 
-                            <div className="mt-2.5 bg-slate-950 p-2 rounded-lg border border-slate-800/80 flex flex-wrap justify-between items-center gap-2 shrink-0">
+                            {/* Feed Rate Override Controls Bar */}
+                            <div className="mt-3 bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 flex flex-wrap justify-between items-center gap-2 shrink-0">
                                 <div className="flex items-center gap-2">
                                     <Gauge className="w-4 h-4 text-cyan-400" />
-                                    <span className="text-xs font-bold text-slate-300">Feed Override: <span className="font-mono text-cyan-400">{feedOverride}%</span></span>
+                                    <span className="text-xs font-bold text-slate-300">Feed Rate Speed Override: <span className="font-mono text-cyan-400">{feedOverride}%</span></span>
                                 </div>
 
-                                <div className="flex items-center gap-1">
+                                <div className="flex items-center gap-1.5">
                                     <button
                                         onClick={() => changeFeedOverride(feedOverride - 10)}
-                                        className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono font-bold rounded"
+                                        className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono font-bold rounded-lg"
                                     >
                                         -10%
                                     </button>
@@ -810,14 +874,14 @@ void sendTelemetryHeartbeat() {
                                         <button
                                             key={pct}
                                             onClick={() => changeFeedOverride(pct)}
-                                            className={`px-2 py-1 rounded text-xs font-mono font-bold transition-all ${feedOverride === pct ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                                            className={`px-3 py-1 rounded-lg text-xs font-mono font-bold transition-all ${feedOverride === pct ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
                                         >
                                             {pct}%
                                         </button>
                                     ))}
                                     <button
                                         onClick={() => changeFeedOverride(feedOverride + 10)}
-                                        className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono font-bold rounded"
+                                        className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono font-bold rounded-lg"
                                     >
                                         +10%
                                     </button>
@@ -825,174 +889,273 @@ void sendTelemetryHeartbeat() {
                             </div>
                         </div>
 
-                        <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 flex flex-col h-44 shrink-0">
-                            <div className="flex justify-between items-center mb-1 text-xs font-bold text-slate-400 uppercase tracking-wider shrink-0">
-                                <span className="flex items-center gap-1.5"><Terminal className="w-3.5 h-3.5 text-cyan-400" /> Serial Console Terminal</span>
-                                <button onClick={() => setLogs([])} className="hover:text-slate-200 text-[11px]">Clear</button>
-                            </div>
+                        {/* Real-time Serial Terminal / Console */}
+                        {!isCanvasExpanded && (
+                            <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 flex flex-col h-40 shrink-0">
+                                <div className="flex justify-between items-center mb-1 text-xs font-bold text-slate-400 uppercase tracking-wider shrink-0">
+                                    <span className="flex items-center gap-1.5"><Terminal className="w-3.5 h-3.5 text-cyan-400" /> Serial Console Output Terminal</span>
+                                    <button onClick={() => setLogs([])} className="hover:text-slate-200 text-[11px]">Clear</button>
+                                </div>
 
-                            <div 
-                                ref={terminalScrollRef}
-                                className="flex-1 bg-[#090D16] border border-slate-900 rounded-lg p-2.5 font-mono text-[11px] overflow-y-auto space-y-1"
-                            >
-                                {logs.map((log, i) => (
-                                    <div
-                                        key={i}
-                                        className={`${log.type === 'cmd' ? 'text-cyan-300 font-semibold' :
-                                            log.type === 'resp' ? 'text-emerald-400' :
-                                                log.type === 'err' ? 'text-rose-400 font-bold' : 'text-slate-400'}`}
-                                    >
-                                        {log.text}
-                                    </div>
-                                ))}
-                            </div>
+                                <div 
+                                    ref={terminalScrollRef}
+                                    className="flex-1 bg-[#090D16] border border-slate-900 rounded-lg p-2.5 font-mono text-[11px] overflow-y-auto space-y-1"
+                                >
+                                    {logs.map((log, i) => (
+                                        <div
+                                            key={i}
+                                            className={`${log.type === 'cmd' ? 'text-cyan-300 font-semibold' :
+                                                log.type === 'resp' ? 'text-emerald-400' :
+                                                    log.type === 'err' ? 'text-rose-400 font-bold' : 'text-slate-400'}`}
+                                        >
+                                            {log.text}
+                                        </div>
+                                    ))}
+                                </div>
 
-                            <form onSubmit={handleSendCommand} className="mt-1.5 flex gap-2 shrink-0">
-                                <input
-                                    type="text"
-                                    placeholder="Ketik perintah GRBL (mis. $H, $X, G0 X0 Y0, M3 S1000)..."
-                                    value={commandInput}
-                                    onChange={e => setCommandInput(e.target.value)}
-                                    className="flex-1 bg-[#090D16] border border-slate-800 rounded-lg px-3 py-1 text-xs text-slate-200 font-mono focus:outline-none focus:border-cyan-500"
-                                />
-                                <button type="submit" className="px-3.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs rounded-lg border border-slate-700">
-                                    Send
-                                </button>
-                            </form>
-                        </div>
+                                <form onSubmit={handleSendCommand} className="mt-1.5 flex gap-2 shrink-0">
+                                    <input
+                                        type="text"
+                                        placeholder="Ketik perintah GRBL (mis. $H, $X, G0 X0 Y0, M3 S1000)..."
+                                        value={commandInput}
+                                        onChange={e => setCommandInput(e.target.value)}
+                                        className="flex-1 bg-[#090D16] border border-slate-800 rounded-lg px-3 py-1 text-xs text-slate-200 font-mono focus:outline-none focus:border-cyan-500"
+                                    />
+                                    <button type="submit" className="px-3.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs rounded-lg border border-slate-700">
+                                        Send
+                                    </button>
+                                </form>
+                            </div>
+                        )}
                     </div>
 
-                    <div className="lg:col-span-5 flex flex-col gap-3 h-full overflow-y-auto pr-1">
-                        <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 shrink-0">
-                            <div className="flex justify-between items-center mb-2.5">
-                                <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Digital Read Out (DRO)</span>
-                                <div className="flex gap-2">
-                                    <button onClick={() => addLog('> $H (Homing)', 'cmd')} className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-cyan-400 border border-slate-700 text-xs font-bold rounded flex items-center gap-1">
-                                        <Home className="w-3.5 h-3.5" /> $H Home
-                                    </button>
-                                    <button onClick={() => addLog('> $X (Unlock)', 'cmd')} className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 text-xs font-bold rounded flex items-center gap-1">
-                                        <Unlock className="w-3.5 h-3.5" /> $X Unlock
-                                    </button>
-                                </div>
-                            </div>
+                    {/* RIGHT PANEL: DRO + JOG + MACROS (4 COLS FOR CLEAN SIDE PANEL) */}
+                    {!isCanvasExpanded && (
+                        <div className="lg:col-span-4 flex flex-col gap-3 h-full overflow-y-auto pr-1">
 
-                            <div className="space-y-2 font-mono">
-                                <div className="bg-[#090D16] border border-slate-900 rounded-lg p-2 flex justify-between items-center">
-                                    <span className="text-cyan-400 font-extrabold text-base w-8">X</span>
-                                    <div className="text-right">
-                                        <div className="text-xl font-extrabold text-slate-100 tracking-tight">{coords.workX.toFixed(3)} <span className="text-xs text-slate-500">mm</span></div>
-                                    </div>
-                                    <button onClick={() => setCoords(c => ({ ...c, workX: 0 }))} className="px-2 py-1 bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-slate-300 text-[11px] font-bold rounded border border-slate-700">
-                                        Zero X
-                                    </button>
-                                </div>
-
-                                <div className="bg-[#090D16] border border-slate-900 rounded-lg p-2 flex justify-between items-center">
-                                    <span className="text-emerald-400 font-extrabold text-base w-8">Y</span>
-                                    <div className="text-right">
-                                        <div className="text-2xl font-extrabold text-slate-100 tracking-tight">{coords.workY.toFixed(3)} <span className="text-xs text-slate-500">mm</span></div>
-                                    </div>
-                                    <button onClick={() => setCoords(c => ({ ...c, workY: 0 }))} className="px-2 py-1 bg-slate-800 hover:bg-emerald-500 hover:text-slate-950 text-slate-300 text-[11px] font-bold rounded border border-slate-700">
-                                        Zero Y
-                                    </button>
-                                </div>
-
-                                <div className="bg-[#090D16] border border-slate-900 rounded-lg p-2 flex justify-between items-center">
-                                    <span className="text-amber-400 font-extrabold text-base w-8">Z</span>
-                                    <div className="text-right">
-                                        <div className="text-xl font-extrabold text-slate-100 tracking-tight">{coords.workZ.toFixed(3)} <span className="text-xs text-slate-500">mm</span></div>
-                                    </div>
-                                    <button onClick={() => setCoords(c => ({ ...c, workZ: 0 }))} className="px-2 py-1 bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-slate-300 text-[11px] font-bold rounded border border-slate-700">
-                                        Zero Z
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 shrink-0">
-                            <div className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">Jog Control Pad</div>
-
-                            <div className="flex justify-between items-center bg-slate-950 p-1.5 rounded-lg border border-slate-800 mb-3">
-                                <span className="text-[11px] text-slate-400 font-semibold">Step (mm):</span>
-                                <div className="flex gap-1">
-                                    {[0.1, 1, 10, 100].map(dist => (
-                                        <button
-                                            key={dist}
-                                            onClick={() => setStepDistance(dist)}
-                                            className={`px-2 py-0.5 rounded text-xs font-mono font-bold transition-all ${stepDistance === dist ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
-                                        >
-                                            {dist}
+                            {/* Digital Readout (DRO) */}
+                            <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 shrink-0">
+                                <div className="flex justify-between items-center mb-2.5">
+                                    <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Digital Read Out (DRO)</span>
+                                    <div className="flex gap-2">
+                                        <button onClick={() => addLog('> $H (Homing)', 'cmd')} className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-cyan-400 border border-slate-700 text-xs font-bold rounded flex items-center gap-1">
+                                            <Home className="w-3.5 h-3.5" /> $H Home
                                         </button>
+                                        <button onClick={() => addLog('> $X (Unlock)', 'cmd')} className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 text-xs font-bold rounded flex items-center gap-1">
+                                            <Unlock className="w-3.5 h-3.5" /> $X Unlock
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <div className="space-y-2 font-mono">
+                                    <div className="bg-[#090D16] border border-slate-900 rounded-lg p-2 flex justify-between items-center">
+                                        <span className="text-cyan-400 font-extrabold text-base w-8">X</span>
+                                        <div className="text-right">
+                                            <div className="text-xl font-extrabold text-slate-100 tracking-tight">{coords.workX.toFixed(3)} <span className="text-xs text-slate-500">mm</span></div>
+                                        </div>
+                                        <button onClick={() => setCoords(c => ({ ...c, workX: 0 }))} className="px-2 py-1 bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-slate-300 text-[11px] font-bold rounded border border-slate-700">
+                                            Zero X
+                                        </button>
+                                    </div>
+
+                                    <div className="bg-[#090D16] border border-slate-900 rounded-lg p-2 flex justify-between items-center">
+                                        <span className="text-emerald-400 font-extrabold text-base w-8">Y</span>
+                                        <div className="text-right">
+                                            <div className="text-xl font-extrabold text-slate-100 tracking-tight">{coords.workY.toFixed(3)} <span className="text-xs text-slate-500">mm</span></div>
+                                        </div>
+                                        <button onClick={() => setCoords(c => ({ ...c, workY: 0 }))} className="px-2 py-1 bg-slate-800 hover:bg-emerald-500 hover:text-slate-950 text-slate-300 text-[11px] font-bold rounded border border-slate-700">
+                                            Zero Y
+                                        </button>
+                                    </div>
+
+                                    <div className="bg-[#090D16] border border-slate-900 rounded-lg p-2 flex justify-between items-center">
+                                        <span className="text-amber-400 font-extrabold text-base w-8">Z</span>
+                                        <div className="text-right">
+                                            <div className="text-xl font-extrabold text-slate-100 tracking-tight">{coords.workZ.toFixed(3)} <span className="text-xs text-slate-500">mm</span></div>
+                                        </div>
+                                        <button onClick={() => setCoords(c => ({ ...c, workZ: 0 }))} className="px-2 py-1 bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-slate-300 text-[11px] font-bold rounded border border-slate-700">
+                                            Zero Z
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Jog Controls */}
+                            <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 shrink-0">
+                                <div className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">Jog Control Pad</div>
+
+                                <div className="flex justify-between items-center bg-slate-950 p-1.5 rounded-lg border border-slate-800 mb-3">
+                                    <span className="text-[11px] text-slate-400 font-semibold">Step (mm):</span>
+                                    <div className="flex gap-1">
+                                        {[0.1, 1, 10, 100].map(dist => (
+                                            <button
+                                                key={dist}
+                                                onClick={() => setStepDistance(dist)}
+                                                className={`px-2 py-0.5 rounded text-xs font-mono font-bold transition-all ${stepDistance === dist ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                                            >
+                                                {dist}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+
+                                <div className="grid grid-cols-3 gap-2 max-w-[220px] mx-auto">
+                                    <div></div>
+                                    <button onClick={() => jog('Y', '+')} className="py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-400 font-extrabold rounded-lg text-sm">Y+</button>
+                                    <div></div>
+
+                                    <button onClick={() => jog('X', '-')} className="py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-400 font-extrabold rounded-lg text-sm">X-</button>
+                                    <button onClick={() => setCoords(c => ({ ...c, workX: 0, workY: 0, workZ: 0 }))} className="py-2.5 bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold rounded-lg text-xs">XY 0</button>
+                                    <button onClick={() => jog('X', '+')} className="py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-400 font-extrabold rounded-lg text-sm">X+</button>
+
+                                    <div></div>
+                                    <button onClick={() => jog('Y', '-')} className="py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-400 font-extrabold rounded-lg text-sm">Y-</button>
+                                    <div></div>
+                                </div>
+
+                                <div className="flex gap-2 mt-3 pt-2 border-t border-slate-800">
+                                    <button onClick={() => jog('Z', '+')} className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-400 font-extrabold rounded-lg text-xs">
+                                        Z+ Up ({stepDistance}mm)
+                                    </button>
+                                    <button onClick={() => jog('Z', '-')} className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-400 font-extrabold rounded-lg text-xs">
+                                        Z- Down ({stepDistance}mm)
+                                    </button>
+                                </div>
+                            </div>
+
+                            {/* Custom JavaScript Macro Buttons Manager */}
+                            <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 flex-1 flex flex-col min-h-[160px]">
+                                <div className="flex justify-between items-center mb-2 shrink-0">
+                                    <span className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
+                                        <Code2 className="w-3.5 h-3.5 text-cyan-400" /> Custom JavaScript Macros
+                                    </span>
+                                    <button
+                                        onClick={() => {
+                                            setEditingMacro(null);
+                                            setNewMacroName('');
+                                            setNewMacroCode('// Tulis script macro JavaScript Anda:\nsendGcode("G90 G0 X10 Y10");\nlogMessage("Macro executed successfully!");');
+                                            setIsMacroModalOpen(true);
+                                        }}
+                                        className="px-2 py-0.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] rounded flex items-center gap-1 shadow-md shadow-cyan-500/20"
+                                    >
+                                        <Plus className="w-3 h-3" /> Add Macro
+                                    </button>
+                                </div>
+
+                                <div className="grid grid-cols-2 gap-2 flex-1 overflow-y-auto">
+                                    {macros.map(m => (
+                                        <div
+                                            key={m.id}
+                                            className="bg-[#090D16] border border-slate-800 hover:border-slate-700 rounded-lg p-2 flex flex-col justify-between"
+                                        >
+                                            <div className="flex justify-between items-start mb-1">
+                                                <span className="font-bold text-[11px] text-slate-200 truncate">{m.name}</span>
+                                                <button
+                                                    onClick={() => setMacros(prev => prev.filter(x => x.id !== m.id))}
+                                                    className="text-slate-500 hover:text-rose-400 ml-1"
+                                                >
+                                                    <Trash2 className="w-3 h-3" />
+                                                </button>
+                                            </div>
+                                            <button
+                                                onClick={() => executeMacro(m)}
+                                                className="w-full py-1 bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-cyan-300 font-mono font-bold text-[10px] rounded transition-all flex items-center justify-center gap-1 border border-slate-700 mt-1"
+                                            >
+                                                <Play className="w-3 h-3" /> Run Macro
+                                            </button>
+                                        </div>
                                     ))}
                                 </div>
                             </div>
+                        </div>
+                    )}
+                </div>
+            )}
 
-                            <div className="grid grid-cols-3 gap-2 max-w-[220px] mx-auto">
-                                <div></div>
-                                <button onClick={() => jog('Y', '+')} className="py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-400 font-extrabold rounded-lg text-sm">Y+</button>
-                                <div></div>
-
-                                <button onClick={() => jog('X', '-')} className="py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-400 font-extrabold rounded-lg text-sm">X-</button>
-                                <button onClick={() => setCoords(c => ({ ...c, workX: 0, workY: 0, workZ: 0 }))} className="py-2.5 bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold rounded-lg text-xs">XY 0</button>
-                                <button onClick={() => jog('X', '+')} className="py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-400 font-extrabold rounded-lg text-sm">X+</button>
-
-                                <div></div>
-                                <button onClick={() => jog('Y', '-')} className="py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-400 font-extrabold rounded-lg text-sm">Y-</button>
-                                <div></div>
+            {/* TAB CONTENT 2: G-CODE EDITOR & PREVIEW */}
+            {activeTab === 'gcode' && (
+                <div className="flex-1 p-4 flex flex-col gap-3 overflow-hidden">
+                    <div className="bg-[#121824] border border-slate-800 rounded-xl p-4 flex flex-col flex-1 overflow-hidden">
+                        <div className="flex justify-between items-center mb-3 shrink-0">
+                            <div>
+                                <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
+                                    <FileCode className="w-5 h-5 text-cyan-400" /> G-Code Line Editor & Inspection
+                                </h2>
+                                <p className="text-xs text-slate-400">Analisis dan periksa setiap instruksi baris G-Code sebelum dieksekusi oleh mesin CNC.</p>
                             </div>
-
-                            <div className="flex gap-2 mt-3 pt-2 border-t border-slate-800">
-                                <button onClick={() => jog('Z', '+')} className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-400 font-extrabold rounded-lg text-xs">
-                                    Z+ Up ({stepDistance}mm)
-                                </button>
-                                <button onClick={() => jog('Z', '-')} className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-400 font-extrabold rounded-lg text-xs">
-                                    Z- Down ({stepDistance}mm)
-                                </button>
-                            </div>
+                            <label className="px-3.5 py-1.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs rounded-lg cursor-pointer flex items-center gap-2">
+                                <Upload className="w-4 h-4" /> Load G-Code File
+                                <input type="file" accept=".gcode,.nc,.tap,.txt" onChange={handleFileUpload} className="hidden" />
+                            </label>
                         </div>
 
-                        <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 flex-1 flex flex-col min-h-[160px]">
-                            <div className="flex justify-between items-center mb-2 shrink-0">
-                                <span className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                                    <Code2 className="w-3.5 h-3.5 text-cyan-400" /> Custom JavaScript Macros
-                                </span>
-                                <button
-                                    onClick={() => {
-                                        setEditingMacro(null);
-                                        setNewMacroName('');
-                                        setNewMacroCode('// Tulis script macro JavaScript Anda:\nsendGcode("G90 G0 X10 Y10");\nlogMessage("Macro executed successfully!");');
-                                        setIsMacroModalOpen(true);
-                                    }}
-                                    className="px-2 py-0.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] rounded flex items-center gap-1 shadow-md shadow-cyan-500/20"
-                                >
-                                    <Plus className="w-3 h-3" /> Add Macro
-                                </button>
-                            </div>
-
-                            <div className="grid grid-cols-2 gap-2 flex-1 overflow-y-auto">
-                                {macros.map(m => (
-                                    <div
-                                        key={m.id}
-                                        className="bg-[#090D16] border border-slate-800 hover:border-slate-700 rounded-lg p-2 flex flex-col justify-between"
-                                    >
-                                        <div className="flex justify-between items-start mb-1">
-                                            <span className="font-bold text-[11px] text-slate-200 truncate">{m.name}</span>
-                                            <button
-                                                onClick={() => setMacros(prev => prev.filter(x => x.id !== m.id))}
-                                                className="text-slate-500 hover:text-rose-400 ml-1"
-                                            >
-                                                <Trash2 className="w-3 h-3" />
-                                            </button>
-                                        </div>
-                                        <button
-                                            onClick={() => executeMacro(m)}
-                                            className="w-full py-1 bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-cyan-300 font-mono font-bold text-[10px] rounded transition-all flex items-center justify-center gap-1 border border-slate-700 mt-1"
-                                        >
-                                            <Play className="w-3 h-3" /> Run Macro
-                                        </button>
+                        {gcodeFile ? (
+                            <div className="bg-[#090D16] border border-slate-900 rounded-xl p-3 font-mono text-xs text-cyan-300 flex-1 overflow-y-auto">
+                                {gcodeFile.lines.map((line, idx) => (
+                                    <div key={idx} className={`py-0.5 px-2 rounded flex gap-4 ${idx === currentLineIndex ? 'bg-cyan-500/20 text-cyan-200 font-bold' : 'hover:bg-slate-900'}`}>
+                                        <span className="text-slate-600 w-12 text-right select-none">{idx + 1}</span>
+                                        <span>{line}</span>
                                     </div>
                                 ))}
                             </div>
+                        ) : (
+                            <div className="flex flex-col items-center justify-center flex-1 py-16 text-slate-500 border border-dashed border-slate-800 rounded-xl">
+                                <FileCode className="w-10 h-10 mb-2 text-slate-700" />
+                                <p className="text-xs font-semibold">Belum ada file G-Code yang dimuat.</p>
+                                <p className="text-[11px] text-slate-600 mt-0.5">Klik button "Load G-Code File" di atas untuk membuka file .gcode atau .nc.</p>
+                            </div>
+                        )}
+                    </div>
+                </div>
+            )}
+
+            {/* TAB CONTENT 3: JAVASCRIPT MACROS MANAGER */}
+            {activeTab === 'macros' && (
+                <div className="flex-1 p-4 flex flex-col gap-3 overflow-y-auto">
+                    <div className="bg-[#121824] border border-slate-800 rounded-xl p-5">
+                        <div className="flex justify-between items-center mb-4">
+                            <div>
+                                <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
+                                    <Code2 className="w-5 h-5 text-cyan-400" /> Custom JavaScript Macro Library
+                                </h2>
+                                <p className="text-xs text-slate-400">Buat script otomatisasi kustom berbasis JavaScript untuk menyederhanakan tugas berulang.</p>
+                            </div>
+                            <button
+                                onClick={() => {
+                                    setEditingMacro(null);
+                                    setNewMacroName('');
+                                    setNewMacroCode('// Tulis script macro JavaScript Anda:\nsendGcode("G90 G0 X10 Y10");\nlogMessage("Macro executed successfully!");');
+                                    setIsMacroModalOpen(true);
+                                }}
+                                className="px-3.5 py-1.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs rounded-lg flex items-center gap-2 shadow-md shadow-cyan-500/20"
+                            >
+                                <Plus className="w-4 h-4" /> Buat Macro Baru
+                            </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                            {macros.map(m => (
+                                <div key={m.id} className="bg-[#090D16] border border-slate-800 rounded-xl p-4 flex flex-col justify-between space-y-3">
+                                    <div>
+                                        <div className="flex justify-between items-start mb-2">
+                                            <h3 className="font-bold text-xs text-slate-100">{m.name}</h3>
+                                            <button onClick={() => setMacros(prev => prev.filter(x => x.id !== m.id))} className="text-slate-500 hover:text-rose-400">
+                                                <Trash2 className="w-3.5 h-3.5" />
+                                            </button>
+                                        </div>
+                                        <pre className="bg-slate-950 p-2.5 rounded-lg text-[11px] font-mono text-cyan-300 max-h-28 overflow-y-auto whitespace-pre-wrap border border-slate-900">
+                                            {m.code}
+                                        </pre>
+                                    </div>
+
+                                    <button
+                                        onClick={() => executeMacro(m)}
+                                        className="w-full py-1.5 bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-cyan-300 font-bold text-xs rounded-lg transition-all flex items-center justify-center gap-2 border border-slate-700"
+                                    >
+                                        <Play className="w-3.5 h-3.5" /> Eksekusi JS Macro
+                                    </button>
+                                </div>
+                            ))}
                         </div>
                     </div>
                 </div>
@@ -1003,7 +1166,6 @@ void sendTelemetryHeartbeat() {
                 <div className="flex-1 p-4 overflow-y-auto">
                     <div className="max-w-7xl mx-auto space-y-4">
                         
-                        {/* Header Banner */}
                         <div className="bg-gradient-to-r from-slate-900 via-cyan-950/40 to-slate-900 border border-cyan-500/30 p-5 rounded-2xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
                             <div className="flex items-center gap-4">
                                 <div className="p-3.5 bg-cyan-500/20 text-cyan-400 rounded-xl border border-cyan-500/30">
@@ -1026,10 +1188,8 @@ void sendTelemetryHeartbeat() {
                             )}
                         </div>
 
-                        {/* 2-Column Main Workspace */}
                         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                             
-                            {/* Left Column: Form Input Specs (5 Cols) */}
                             <div className="lg:col-span-5 bg-[#121824] border border-slate-800 rounded-2xl p-5 space-y-4">
                                 <h3 className="text-xs font-extrabold text-cyan-400 uppercase tracking-wider flex items-center gap-2 pb-2 border-b border-slate-800">
                                     <Settings className="w-4 h-4" /> 1. Parameter Identitas & Spesifikasi Mesin
@@ -1125,7 +1285,6 @@ void sendTelemetryHeartbeat() {
                                         </div>
                                     </div>
 
-                                    {/* Resolution Settings */}
                                     <div className="bg-[#090D16] p-3 rounded-xl border border-slate-800/80 space-y-2">
                                         <label className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">Resolusi Motor Stepper (Steps / mm)</label>
                                         <div className="grid grid-cols-3 gap-2">
@@ -1159,7 +1318,6 @@ void sendTelemetryHeartbeat() {
                                         </div>
                                     </div>
 
-                                    {/* Network WiFi Credentials */}
                                     <div className="grid grid-cols-2 gap-2">
                                         <div>
                                             <label className="block font-semibold text-slate-300 mb-1">WiFi SSID</label>
@@ -1190,7 +1348,6 @@ void sendTelemetryHeartbeat() {
                                 </form>
                             </div>
 
-                            {/* Right Column: Live Output Firmware Arduino IDE (.INO) Code Terminal (7 Cols) */}
                             <div className="lg:col-span-7 bg-[#121824] border border-slate-800 rounded-2xl p-5 flex flex-col justify-between space-y-3">
                                 <div>
                                     <div className="flex flex-wrap justify-between items-center mb-3 gap-2">
@@ -1216,7 +1373,6 @@ void sendTelemetryHeartbeat() {
                                         </div>
                                     </div>
 
-                                    {/* Security Token Status Info */}
                                     <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 mb-3 flex items-center justify-between text-xs font-mono">
                                         <span className="text-slate-400 flex items-center gap-1.5">
                                             <ShieldCheck className="w-4 h-4 text-emerald-400" /> Auth Token:
@@ -1226,7 +1382,6 @@ void sendTelemetryHeartbeat() {
                                         </span>
                                     </div>
 
-                                    {/* Code Editor Container */}
                                     <div className="bg-[#090D16] border border-slate-900 rounded-xl p-4 font-mono text-[11px] text-cyan-300 max-h-[380px] overflow-y-auto leading-relaxed">
                                         <pre className="whitespace-pre-wrap">{generatedArduinoCode}</pre>
                                     </div>
@@ -1343,7 +1498,7 @@ void sendTelemetryHeartbeat() {
                 </div>
             )}
 
-            {/* Device Register / Auto Firmware Generator Wizard Modal */}
+            {/* Device Register Wizard Modal */}
             <DeviceRegisterWizard
                 isOpen={wizardOpen}
                 onClose={() => setWizardOpen(false)}
