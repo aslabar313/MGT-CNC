@@ -41,16 +41,46 @@ export default function DashboardPage() {
                     </p>
                 </div>
                 <div className="flex items-center gap-3">
+                    <a
+                        href="/control"
+                        className="px-4 py-2 bg-gradient-to-r from-cyan-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-slate-950 font-extrabold text-xs rounded-lg shadow-lg shadow-cyan-500/20 flex items-center gap-2 transition-all"
+                    >
+                        <Cpu className="w-4 h-4" /> 🎮 Buka Segmen A: MGT-CNC CONTROL
+                    </a>
                     <button 
                         onClick={fetchFleet} 
                         className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-semibold flex items-center gap-2 border border-slate-700 transition-all"
                     >
-                        <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh Data
+                        <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
                     </button>
-                    <span className="flex items-center gap-2 text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-3 py-1.5 rounded-full text-xs font-semibold">
-                        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> IoT Fleet Sync Active
+                    <span className="hidden sm:flex items-center gap-2 text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-3 py-1.5 rounded-full text-xs font-semibold">
+                        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> Sync Active
                     </span>
                 </div>
+            </div>
+
+            {/* Segmen A Quick Switch Banner */}
+            <div className="bg-gradient-to-r from-slate-900 via-cyan-950/40 to-slate-900 border border-cyan-500/30 p-5 rounded-2xl mb-8 flex flex-col md:flex-row justify-between items-start md:items-center gap-4 shadow-xl">
+                <div className="flex items-center gap-4">
+                    <div className="p-3 bg-cyan-500/20 text-cyan-400 rounded-xl border border-cyan-500/30 font-bold text-2xl">
+                        🎮
+                    </div>
+                    <div>
+                        <div className="flex items-center gap-2">
+                            <h3 className="font-extrabold text-lg text-slate-100">Segmen A: MGT-CNC CONTROL ENGINE</h3>
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 uppercase">OpenBuilds Adaptation</span>
+                        </div>
+                        <p className="text-xs text-slate-400 mt-1">
+                            Aplikasi kontroler CNC industri: Visualizer Toolpath 2D, G-Code Runner, DRO Readout, Jogging Pad, dan JavaScript Macro Sandbox.
+                        </p>
+                    </div>
+                </div>
+                <a
+                    href="/control"
+                    className="px-6 py-3 bg-gradient-to-r from-cyan-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-slate-950 font-extrabold text-xs rounded-xl shadow-lg shadow-cyan-500/20 flex items-center gap-2 transition-all shrink-0 uppercase tracking-wider"
+                >
+                    <Cpu className="w-4 h-4" /> Masuk Ke Segmen A Control Engine &rarr;
+                </a>
             </div>
 
             {/* Metric KPI Cards Banner */}
