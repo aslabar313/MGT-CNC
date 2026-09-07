@@ -2,1516 +2,1393 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { 
-    Play, Pause, Square, Upload, RotateCcw, Home, Lock, Unlock, 
-    Compass, Terminal, Code2, Plus, Trash2, Cpu, Zap, AlertOctagon, 
-    CheckCircle2, RefreshCw, Settings, Sliders, LayoutDashboard, Layers, FileCode,
-    ZoomIn, ZoomOut, Maximize2, Minimize2, Gauge, Activity, Download, Copy, Check, ShieldCheck, Sparkles, Move
+    Play, Pause, Square, RotateCcw, Home, Lock, Unlock, Settings, Sliders, 
+    LayoutDashboard, FileCode, Terminal, Cpu, Zap, AlertTriangle, CheckCircle2, 
+    RefreshCw, Wrench, ShieldAlert, History, Smartphone, Monitor, Info, 
+    Plus, Trash2, Copy, Check, Download, FolderOpen, Eye, Activity, Gauge, Server, ChevronRight
 } from 'lucide-react';
 import DeviceRegisterWizard from './DeviceRegisterWizard';
 
-interface Macro {
+// State Machine Types
+type JobState = 'READY' | 'LOADED' | 'RUNNING' | 'PAUSED' | 'COMPLETED' | 'ERROR' | 'ALARM';
+type ViewMode = 'web' | 'tft35'; // Desktop Web view vs 3.5" TFT 480x320 Touch Screen simulator
+type PageTab = 'home' | 'files' | 'running' | 'macro' | 'tech';
+
+interface GCodeFile {
     id: string;
     name: string;
-    code: string;
+    size: string;
+    lines: number;
+    estimatedTime: string;
+    material: string;
+    tool: string;
+    lastRun?: string;
+    runCount: number;
+}
+
+interface MacroItem {
+    id: string;
+    name: string;
+    command: string;
     color: string;
+    icon: string;
+    description: string;
+}
+
+interface JobHistoryItem {
+    id: string;
+    fileName: string;
+    runDate: string;
+    duration: string;
+    status: 'COMPLETED' | 'ABORTED' | 'ERROR';
+    operator: string;
 }
 
 export default function OpenBuildsControlUI() {
-    // Active Tab Navigation State
-    const [activeTab, setActiveTab] = useState<'control' | 'gcode' | 'macros' | 'firmware' | 'settings'>('control');
+    // ------------------------------------------------------------------
+    // NAVIGATION & VIEW MODE STATES
+    // ------------------------------------------------------------------
+    const [viewMode, setViewMode] = useState<ViewMode>('web');
+    const [activePage, setActivePage] = useState<PageTab>('home');
+    const [wizardOpen, setWizardOpen] = useState<boolean>(false);
+    const [showArchDocModal, setShowArchDocModal] = useState<boolean>(false);
 
-    // Machine Connection & State
-    const [connectedDevice, setConnectedDevice] = useState({
-        deviceId: 'MGT-CNC-ESP32-001',
-        machineName: 'Mill-Master Pro 3040',
-        machineProfile: '3-Axis CNC Router',
-        status: 'IDLE' // IDLE, RUNNING, PAUSED, ALARM
+    // ------------------------------------------------------------------
+    // TECH MODE HOLD LOGIC (3 Seconds Hold Security)
+    // ------------------------------------------------------------------
+    const [techHoldTimer, setTechHoldTimer] = useState<number | null>(null);
+    const [techHoldProgress, setTechHoldProgress] = useState<number>(0);
+    const [techUnlocked, setTechUnlocked] = useState<boolean>(false);
+
+    // ------------------------------------------------------------------
+    // MACHINE & JOB STATE MACHINE
+    // ------------------------------------------------------------------
+    const [jobState, setJobState] = useState<JobState>('READY');
+    const [currentFile, setCurrentFile] = useState<GCodeFile>({
+        id: '1',
+        name: 'Cabinet.nc',
+        size: '1.4 MB',
+        lines: 14250,
+        estimatedTime: '15:30',
+        material: 'Wood / MDF 18mm',
+        tool: '6mm 2-Flute Downcut',
+        runCount: 25
     });
 
-    const [wizardOpen, setWizardOpen] = useState(false);
+    const [jobProgress, setJobProgress] = useState<number>(0);
+    const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
+    const totalSeconds = 930; // 15m 30s
+    const [alarmReason, setAlarmReason] = useState<string>('Limit switch X- triggered or E-Stop pressed');
 
-    // Form Input Registrasi Mesin & Firmware Generator State
-    const [regForm, setRegForm] = useState({
-        deviceId: 'MGT-CNC-ESP32-8F31',
-        machineName: 'Mill-Master Pro 3040',
-        machineProfile: '3-Axis CNC Router',
-        category: 'Woodworking & MDF',
-        controllerType: 'GRBL 1.1h',
-        baudRate: 115200,
-        stepX: 400,
-        stepY: 400,
-        stepZ: 800,
-        wifiSsid: 'MGT_FACTORY_WIFI',
-        wifiPassword: 'Password123',
-        apiEndpoint: 'https://mgt-cnc.saas.internal/api'
+    // ------------------------------------------------------------------
+    // SAFETY UX MODALS
+    // ------------------------------------------------------------------
+    const [showStartConfirmation, setShowStartConfirmation] = useState<boolean>(false);
+    const [showErrorModal, setShowErrorModal] = useState<boolean>(false);
+    const [safetyChecklist, setSafetyChecklist] = useState({
+        clamping: true,
+        dustExtractor: true,
+        goggles: true
     });
 
-    const [deviceToken, setDeviceToken] = useState('MGT_SEC_4D47542D434E432D45535033');
-    const [copied, setCopied] = useState(false);
-    const [savedNotice, setSavedNotice] = useState(false);
-
-    // Auto-generate Arduino IDE Code string
-    const generatedArduinoCode = `/*
- * MGT-CNC Smart Machine Firmware v2.0.0 (Production Dual-Core Architecture)
- * Target Hardware : ESP32-S3 Board (FreeRTOS Dual-Core Enabled)
- * Target Device ID: ${regForm.deviceId}
- * Machine Name    : ${regForm.machineName}
- * Controller      : ${regForm.controllerType} @ ${regForm.baudRate} baud
- */
-
-#include <Arduino.h>
-#include <WiFi.h>
-#include <HTTPClient.h>
-#include <HardwareSerial.h>
-#include <ArduinoJson.h>
-
-const char* DEVICE_ID       = "${regForm.deviceId}";
-const char* MACHINE_NAME    = "${regForm.machineName}";
-const char* DEVICE_TOKEN    = "${deviceToken}";
-const char* API_BASE_URL    = "${regForm.apiEndpoint}";
-
-#define GRBL_UART_NUM     1
-#define GRBL_TX_PIN       43
-#define GRBL_RX_PIN       44
-#define GRBL_BAUD_RATE    ${regForm.baudRate}
-#define HARDWARE_ESTOP_PIN 4
-
-enum class MachineState { IDLE, RUNNING, PAUSED, ALARM, E_STOP_ACTIVE };
-volatile MachineState g_currentMachineState = MachineState::IDLE;
-
-HardwareSerial SerialGrbl(GRBL_UART_NUM);
-
-void IRAM_ATTR handleHardwareESTOP_ISR() {
-    g_currentMachineState = MachineState::E_STOP_ACTIVE;
-    SerialGrbl.write('!');
-    SerialGrbl.write(0x18);
-}
-
-void TaskCNCControl(void *pvParameters) {
-    SerialGrbl.begin(GRBL_BAUD_RATE, SERIAL_8N1, GRBL_RX_PIN, GRBL_TX_PIN);
-    pinMode(HARDWARE_ESTOP_PIN, INPUT_PULLUP);
-    attachInterrupt(digitalPinToInterrupt(HARDWARE_ESTOP_PIN), handleHardwareESTOP_ISR, FALLING);
-
-    char rxBuffer[256];
-    size_t rxIndex = 0;
-
-    for (;;) {
-        if (g_currentMachineState == MachineState::E_STOP_ACTIVE) {
-            vTaskDelay(pdMS_TO_TICKS(50));
-            continue;
-        }
-
-        while (SerialGrbl.available() > 0) {
-            char c = SerialGrbl.read();
-            if (c == '\\n' || c == '\\r') {
-                if (rxIndex > 0) {
-                    rxBuffer[rxIndex] = '\\0';
-                    if (rxBuffer[0] == '<') {
-                        if (strstr(rxBuffer, "Idle")) g_currentMachineState = MachineState::IDLE;
-                        else if (strstr(rxBuffer, "Run")) g_currentMachineState = MachineState::RUNNING;
-                        else if (strstr(rxBuffer, "Hold")) g_currentMachineState = MachineState::PAUSED;
-                        else if (strstr(rxBuffer, "Alarm")) g_currentMachineState = MachineState::ALARM;
-                    }
-                    rxIndex = 0;
-                }
-            } else if (rxIndex < sizeof(rxBuffer) - 1) {
-                rxBuffer[rxIndex++] = c;
-            }
-        }
-
-        while (Serial.available() > 0) {
-            SerialGrbl.write(Serial.read());
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(5));
-    }
-}
-
-void TaskNetworkTelemetry(void *pvParameters) {
-    unsigned long lastHeartbeat = 0;
-    for (;;) {
-        if (WiFi.status() == WL_CONNECTED && millis() - lastHeartbeat > 10000) {
-            lastHeartbeat = millis();
-            HTTPClient http;
-            http.begin(String(API_BASE_URL) + "/device/heartbeat");
-            http.addHeader("Content-Type", "application/json");
-            http.POST("{\"deviceId\":\"" + String(DEVICE_ID) + "\",\"uptime\":" + String(millis()/1000) + "}");
-            http.end();
-        }
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-}
-
-void setup() {
-    Serial.begin(115200);
-    xTaskCreatePinnedToCore(TaskCNCControl, "TaskCNC", 8192, NULL, 5, NULL, 1);
-    xTaskCreatePinnedToCore(TaskNetworkTelemetry, "TaskNet", 8192, NULL, 1, NULL, 0);
-}
-
-void loop() {
-    vTaskDelete(NULL);
-}
-`;
-
-    // Machine Calibration State
-    const [machineSettings, setMachineSettings] = useState({
-        stepX: 400,
-        stepY: 400,
-        stepZ: 800,
-        maxFeedX: 3000,
-        maxFeedY: 3000,
-        maxFeedZ: 1000,
-        accelX: 100,
-        accelY: 100,
-        accelZ: 50,
-        workAreaX: 300,
-        workAreaY: 400,
-        workAreaZ: 80,
-        baudRate: 115200,
-        controllerType: 'GRBL 1.1h'
-    });
-
-    // DRO Coordinates
-    const [coords, setCoords] = useState({
-        workX: 0.000,
-        workY: 0.000,
-        workZ: 0.000,
-        machX: 0.000,
-        machY: 0.000,
-        machZ: 0.000
-    });
-
-    // Jog Settings
-    const [stepDistance, setStepDistance] = useState<number>(10);
-    const [jogFeed, setJogFeed] = useState<number>(1000);
-
-    // G-Code File & Execution State
-    const [gcodeFile, setGcodeFile] = useState<{ 
-        name: string; 
-        lines: string[];
-        bounds: { minX: number; maxX: number; minY: number; maxY: number };
-    } | null>(null);
-
-    const [currentLineIndex, setCurrentLineIndex] = useState<number>(0);
-    const [isRunning, setIsRunning] = useState<boolean>(false);
-    const [isPaused, setIsPaused] = useState<boolean>(false);
-    const [feedOverride, setFeedOverride] = useState<number>(100);
-
-    // Visualizer Expansion & Pan States
-    const [isCanvasExpanded, setIsCanvasExpanded] = useState<boolean>(false);
-    const [zoomLevel, setZoomLevel] = useState<number>(1.0);
-    const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-    const [isDragging, setIsDragging] = useState<boolean>(false);
-    const [dragStart, setDragStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-    const [mouseCoords, setMouseCoords] = useState<{ x: number; y: number } | null>(null);
-
-    // Console Logs
-    const [logs, setLogs] = useState<Array<{ text: string; type: 'cmd' | 'resp' | 'sys' | 'err' }>>([
-        { text: 'MGT-CNC Smart Control Interface Initialized.', type: 'sys' },
-        { text: 'Connected to Hardware Controller ESP32-S3 via WebSockets / GRBL 1.1h.', type: 'sys' },
-        { text: 'Grbl 1.1h [\'$\' for help]', type: 'resp' }
-    ]);
-    const [commandInput, setCommandInput] = useState('');
-
-    // Custom JavaScript Macros
-    const [macros, setMacros] = useState<Macro[]>([
-        {
-            id: 'm1',
-            name: 'Probe Z-Zero',
-            code: `logMessage("Initiating Touch Plate Probe Z...");\nsendGcode("G91 G38.2 Z-25 F80");\nsendGcode("G92 Z15.00");\nsendGcode("G90 G0 Z25 F500");\nlogMessage("Z Zero Calibrated!");`,
-            color: 'cyan'
-        },
-        {
-            id: 'm2',
-            name: 'Go Work Zero',
-            code: `logMessage("Moving to G54 Work Zero...");\nsendGcode("G90 G0 Z10");\nsendGcode("G0 X0 Y0");\nsendGcode("G0 Z0");`,
-            color: 'indigo'
-        },
-        {
-            id: 'm3',
-            name: 'Spindle 5000 RPM',
-            code: `logMessage("Starting Spindle 5000 RPM...");\nsendGcode("M3 S5000");\ndelay(1000);\nlogMessage("Spindle ready.");`,
-            color: 'emerald'
-        },
-        {
-            id: 'm4',
-            name: 'Laser Pulse Test',
-            code: `logMessage("Laser 10% pulse test (500ms)...");\nsendGcode("M3 S100");\ndelay(500);\nsendGcode("M5");`,
-            color: 'amber'
-        }
+    // ------------------------------------------------------------------
+    // SAMPLE G-CODE FILES DATABASE
+    // ------------------------------------------------------------------
+    const [gcodeFiles, setGcodeFiles] = useState<GCodeFile[]>([
+        { id: '1', name: 'Cabinet.nc', size: '1.4 MB', lines: 14250, estimatedTime: '15:30', material: 'Wood / MDF 18mm', tool: '6mm 2-Flute Downcut', runCount: 25, lastRun: 'Today, 14:20' },
+        { id: '2', name: 'Table_Leg_3D.nc', size: '4.8 MB', lines: 48900, estimatedTime: '45:10', material: 'Teak Wood', tool: '3.175mm Ballnose', runCount: 8, lastRun: 'Yesterday' },
+        { id: '3', name: 'Logo_Signboard.gcode', size: '850 KB', lines: 8400, estimatedTime: '08:45', material: 'Acrylic 5mm', tool: '4mm Single Flute', runCount: 14, lastRun: '05 Sep 2026' },
+        { id: '4', name: 'Aluminum_Bracket.nc', size: '2.1 MB', lines: 21000, estimatedTime: '22:00', material: 'Aluminum 6061', tool: '4mm Single Flute ALU', runCount: 3, lastRun: '01 Sep 2026' },
+        { id: '5', name: 'MDF_Door_Pattern.nc', size: '3.2 MB', lines: 31200, estimatedTime: '32:15', material: 'MDF 15mm', tool: '8mm Compression', runCount: 42, lastRun: '28 Aug 2026' }
     ]);
 
-    const [editingMacro, setEditingMacro] = useState<Macro | null>(null);
+    // ------------------------------------------------------------------
+    // MACRO ENGINE STATES
+    // ------------------------------------------------------------------
+    const [macros, setMacros] = useState<MacroItem[]>([
+        { id: 'm1', name: 'HOME MACHINE', command: '$H', color: 'bg-emerald-600 hover:bg-emerald-500', icon: '🏠', description: 'Run $H homing cycle on all axes' },
+        { id: 'm2', name: 'SAFE Z POSITION', command: 'G0 Z50', color: 'bg-sky-600 hover:bg-sky-500', icon: '🛡️', description: 'Retract Z spindle to 50mm clearance' },
+        { id: 'm3', name: 'ZERO WORKPIECE', command: 'G10 L20 P1 X0 Y0 Z0', color: 'bg-indigo-600 hover:bg-indigo-500', icon: '🎯', description: 'Set current position as WCS G54 (X0 Y0 Z0)' },
+        { id: 'm4', name: 'TOOL CHANGE', command: 'G0 Z50\nG0 X0 Y0\nM6', color: 'bg-amber-600 hover:bg-amber-500', icon: '🔧', description: 'Move to front tool change position' },
+        { id: 'm5', name: 'SPINDLE TEST 12K', command: 'M3 S12000', color: 'bg-purple-600 hover:bg-purple-500', icon: '🌀', description: 'Start spindle forward at 12,000 RPM' },
+        { id: 'm6', name: 'DUST EXTRACTOR', command: 'M8', color: 'bg-teal-600 hover:bg-teal-500', icon: '🧹', description: 'Turn Coolant/Dust Vacuum Relay ON' }
+    ]);
     const [newMacroName, setNewMacroName] = useState('');
-    const [newMacroCode, setNewMacroCode] = useState('');
-    const [isMacroModalOpen, setIsMacroModalOpen] = useState(false);
+    const [newMacroCmd, setNewMacroCmd] = useState('');
+    const [macroNotice, setMacroNotice] = useState<string | null>(null);
 
-    // Canvas Visualizer Ref & Console Terminal Ref
-    const canvasRef = useRef<HTMLCanvasElement | null>(null);
-    const terminalScrollRef = useRef<HTMLDivElement | null>(null);
+    // ------------------------------------------------------------------
+    // JOB HISTORY DATABASE
+    // ------------------------------------------------------------------
+    const [jobHistory, setJobHistory] = useState<JobHistoryItem[]>([
+        { id: 'h1', fileName: 'Cabinet.nc', runDate: '2026-09-07 14:20', duration: '15m 28s', status: 'COMPLETED', operator: 'Operator Budi' },
+        { id: 'h2', fileName: 'Cabinet.nc', runDate: '2026-09-07 11:05', duration: '15m 31s', status: 'COMPLETED', operator: 'Operator Budi' },
+        { id: 'h3', fileName: 'Table_Leg_3D.nc', runDate: '2026-09-06 16:40', duration: '45m 12s', status: 'COMPLETED', operator: 'Teknisi Andi' },
+        { id: 'h4', fileName: 'Aluminum_Bracket.nc', runDate: '2026-09-05 09:15', duration: '08m 10s', status: 'ABORTED', operator: 'Operator Budi' }
+    ]);
 
-    // Add log entry
-    const addLog = (text: string, type: 'cmd' | 'resp' | 'sys' | 'err' = 'sys') => {
-        setLogs(prev => [...prev.slice(-200), { text, type }]);
-    };
+    // ------------------------------------------------------------------
+    // MAINTENANCE TRACKER
+    // ------------------------------------------------------------------
+    const [spindleHours, setSpindleHours] = useState<number>(42.5); // Max 50
+    const [leadScrewHours, setLeadScrewHours] = useState<number>(85.0); // Max 100
 
-    // Auto scroll terminal log on update
+    // ------------------------------------------------------------------
+    // JOGGING & TECH TELEMETRY
+    // ------------------------------------------------------------------
+    const [position, setPosition] = useState({ x: 0.000, y: 0.000, z: 50.000 });
+    const [jogStep, setJogStep] = useState<number>(10.0);
+    const [feedRate, setFeedRate] = useState<number>(1000);
+    const [spindleRpm, setSpindleRpm] = useState<number>(12000);
+    const [spindleOn, setSpindleOn] = useState<boolean>(false);
+    const [uartLogs, setUartLogs] = useState<string[]>([
+        '[MGT-CNC] ESP32-S3 FreeRTOS Core 0 initialized.',
+        '[MGT-CNC] TFT_eSPI 480x320 Display driver loaded.',
+        '[GRBL] Grbl 1.1h [\'$\' for help]',
+        '[SD] SD Card mounted successfully. 16GB Free.',
+        '[MGT-CNC] Ready for operator commands.'
+    ]);
+    const [customGCodeCmd, setCustomGCodeCmd] = useState('');
+
+    // ------------------------------------------------------------------
+    // SIMULATED JOB TIMER RUNNER
+    // ------------------------------------------------------------------
     useEffect(() => {
-        if (terminalScrollRef.current) {
-            terminalScrollRef.current.scrollTop = terminalScrollRef.current.scrollHeight;
-        }
-    }, [logs]);
-
-    // Feed Override Handler
-    const changeFeedOverride = (newPct: number) => {
-        const clampedPct = Math.min(200, Math.max(10, newPct));
-        setFeedOverride(clampedPct);
-        addLog(`[Feed Override] Set to ${clampedPct}%`, 'sys');
-        addLog(`> Realtime Command: Feed Rate Override ${clampedPct}%`, 'cmd');
-        addLog('ok', 'resp');
-    };
-
-    // Terminal command submit
-    const handleSendCommand = (e: React.FormEvent) => {
-        e.preventDefault();
-        if (!commandInput.trim()) return;
-        const cmd = commandInput.trim().toUpperCase();
-        addLog(`> ${cmd}`, 'cmd');
-
-        if (cmd === '$H') {
-            addLog('Homing cycle initialized...', 'sys');
-            setCoords({ workX: 0, workY: 0, workZ: 0, machX: 0, machY: 0, machZ: 0 });
-            addLog('ok', 'resp');
-        } else if (cmd === '$X') {
-            setConnectedDevice(prev => ({ ...prev, status: 'IDLE' }));
-            addLog('[Unlock] Machine alarm reset', 'sys');
-            addLog('ok', 'resp');
-        } else if (cmd.startsWith('G0') || cmd.startsWith('G1')) {
-            const matchX = cmd.match(/X(-?\d+\.?\d*)/);
-            const matchY = cmd.match(/Y(-?\d+\.?\d*)/);
-            const matchZ = cmd.match(/Z(-?\d+\.?\d*)/);
-            setCoords(prev => ({
-                ...prev,
-                workX: matchX ? parseFloat(matchX[1]) : prev.workX,
-                workY: matchY ? parseFloat(matchY[1]) : prev.workY,
-                workZ: matchZ ? parseFloat(matchZ[1]) : prev.workZ,
-            }));
-            addLog('ok', 'resp');
-        } else {
-            addLog('ok', 'resp');
-        }
-        setCommandInput('');
-    };
-
-    // Handle G-code file upload
-    const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        const reader = new FileReader();
-        reader.onload = (event) => {
-            const text = event.target?.result as string;
-            const lines = text.split('\n').map(l => l.trim()).filter(l => l.length > 0 && !l.startsWith(';'));
-            
-            let minX = 0, maxX = 0, minY = 0, maxY = 0;
-            lines.forEach(line => {
-                const mX = line.match(/X(-?\d+\.?\d*)/i);
-                const mY = line.match(/Y(-?\d+\.?\d*)/i);
-                if (mX) {
-                    const vx = parseFloat(mX[1]);
-                    if (vx < minX) minX = vx;
-                    if (vx > maxX) maxX = vx;
-                }
-                if (mY) {
-                    const vy = parseFloat(mY[1]);
-                    if (vy < minY) minY = vy;
-                    if (vy > maxY) maxY = vy;
-                }
-            });
-
-            setGcodeFile({ 
-                name: file.name, 
-                lines,
-                bounds: { minX, maxX, minY, maxY }
-            });
-            setCurrentLineIndex(0);
-            setZoomLevel(1.0);
-            setPanOffset({ x: 0, y: 0 });
-            addLog(`Loaded G-Code file: ${file.name} (${lines.length} lines)`, 'sys');
-            addLog(`G-Code Work Bounds: X[${minX.toFixed(1)} to ${maxX.toFixed(1)}], Y[${minY.toFixed(1)} to ${maxY.toFixed(1)}]`, 'sys');
-        };
-        reader.readAsText(file);
-    };
-
-    // Dynamic Speed Execution Loop (Feed Override Enabled)
-    useEffect(() => {
-        let interval: any = null;
-        if (isRunning && !isPaused && gcodeFile && currentLineIndex < gcodeFile.lines.length) {
-            const delayMs = Math.max(20, Math.round(200 / (feedOverride / 100)));
-
+        let interval: NodeJS.Timeout;
+        if (jobState === 'RUNNING') {
             interval = setInterval(() => {
-                setCurrentLineIndex(prev => {
+                setElapsedSeconds((prev) => {
                     const next = prev + 1;
-                    if (next >= gcodeFile.lines.length) {
-                        setIsRunning(false);
-                        setConnectedDevice(d => ({ ...d, status: 'IDLE' }));
-                        addLog(`Job Complete: ${gcodeFile.name}`, 'sys');
-                        return prev;
-                    }
-                    const line = gcodeFile.lines[next];
-                    if (line) {
-                        const matchX = line.match(/X(-?\d+\.?\d*)/i);
-                        const matchY = line.match(/Y(-?\d+\.?\d*)/i);
-                        const matchZ = line.match(/Z(-?\d+\.?\d*)/i);
-                        if (matchX || matchY || matchZ) {
-                            setCoords(c => ({
-                                ...c,
-                                workX: matchX ? parseFloat(matchX[1]) : c.workX,
-                                workY: matchY ? parseFloat(matchY[1]) : c.workY,
-                                workZ: matchZ ? parseFloat(matchZ[1]) : c.workZ,
-                            }));
-                        }
+                    const pct = Math.min(100, Math.round((next / totalSeconds) * 100));
+                    setJobProgress(pct);
+                    if (next >= totalSeconds) {
+                        setJobState('COMPLETED');
+                        setJobHistory(h => [
+                            {
+                                id: 'h_' + Date.now(),
+                                fileName: currentFile.name,
+                                runDate: new Date().toISOString().replace('T', ' ').substring(0, 16),
+                                duration: formatTime(next),
+                                status: 'COMPLETED',
+                                operator: 'Operator 01'
+                            },
+                            ...h
+                        ]);
+                        return totalSeconds;
                     }
                     return next;
                 });
-            }, delayMs);
+            }, 1000);
         }
         return () => clearInterval(interval);
-    }, [isRunning, isPaused, gcodeFile, currentLineIndex, feedOverride]);
+    }, [jobState, totalSeconds, currentFile.name]);
 
-    // Canvas Mouse Drag & Pan Event Handlers
-    const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-        setIsDragging(true);
-        setDragStart({ x: e.clientX - panOffset.x, y: e.clientY - panOffset.y });
+    // ------------------------------------------------------------------
+    // HELPER FUNCTIONS
+    // ------------------------------------------------------------------
+    const formatTime = (secs: number) => {
+        const m = Math.floor(secs / 60);
+        const s = secs % 60;
+        return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
     };
 
-    const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        const rect = canvas.getBoundingClientRect();
-        const mx = e.clientX - rect.left;
-        const my = e.clientY - rect.top;
-
-        if (isDragging) {
-            setPanOffset({
-                x: e.clientX - dragStart.x,
-                y: e.clientY - dragStart.y
-            });
-        }
-
-        // Calculate workspace coordinates under cursor
-        const width = canvas.width;
-        const height = canvas.height;
-        const offsetX = (width / 2) + panOffset.x;
-        const offsetY = (height / 2) + panOffset.y;
-        const scale = 2.5 * zoomLevel;
-
-        const workX = (mx - offsetX) / scale;
-        const workY = (offsetY - my) / scale;
-        setMouseCoords({ x: workX, y: workY });
+    const handleExecuteMacro = (macro: MacroItem) => {
+        const timestamp = new Date().toLocaleTimeString();
+        setUartLogs(prev => [...prev.slice(-40), `[${timestamp}] EXEC MACRO: ${macro.name} (${macro.command.replace(/\n/g, ' | ')})`, `[GRBL] ok`]);
+        setMacroNotice(`Executing: ${macro.name}`);
+        setTimeout(() => setMacroNotice(null), 2500);
     };
 
-    const handleMouseUp = () => {
-        setIsDragging(false);
+    const handleStartClick = () => {
+        if (jobState === 'ALARM' || jobState === 'ERROR') {
+            setShowErrorModal(true);
+            return;
+        }
+        setShowStartConfirmation(true);
     };
 
-    // Canvas 2D Toolpath Visualizer Render with High Resolution & Pan Offset
-    useEffect(() => {
-        if (activeTab !== 'control') return;
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-
-        const width = canvas.clientWidth || 800;
-        const height = canvas.clientHeight || 450;
-        if (canvas.width !== width || canvas.height !== height) {
-            canvas.width = width;
-            canvas.height = height;
+    const confirmAndStartJob = () => {
+        setShowStartConfirmation(false);
+        setJobState('RUNNING');
+        if (elapsedSeconds >= totalSeconds || jobState === 'COMPLETED') {
+            setElapsedSeconds(0);
+            setJobProgress(0);
         }
+        setActivePage('running');
+        setUartLogs(prev => [...prev.slice(-40), `[MGT-CNC] START JOB: ${currentFile.name}`, `[GRBL] M3 S${spindleRpm}`, `[GRBL] G0 X0 Y0 Z5`, `[GRBL] ok`]);
+    };
 
-        ctx.fillStyle = '#070B12';
-        ctx.fillRect(0, 0, width, height);
-
-        // Draw grid
-        ctx.strokeStyle = '#141E2E';
-        ctx.lineWidth = 1;
-        const gridSize = 40 * zoomLevel;
-        for (let x = (panOffset.x % gridSize); x < width; x += gridSize) {
-            ctx.beginPath();
-            ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke();
-        }
-        for (let y = (panOffset.y % gridSize); y < height; y += gridSize) {
-            ctx.beginPath();
-            ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke();
-        }
-
-        let scale = 2.2 * zoomLevel;
-        let offsetX = (width / 2) + panOffset.x;
-        let offsetY = (height / 2) + panOffset.y;
-
-        if (gcodeFile && gcodeFile.bounds) {
-            const { minX, maxX, minY, maxY } = gcodeFile.bounds;
-            const spanX = Math.max(10, maxX - minX);
-            const spanY = Math.max(10, maxY - minY);
-            
-            const fitScaleX = (width * 0.8) / spanX;
-            const fitScaleY = (height * 0.8) / spanY;
-            scale = Math.min(fitScaleX, fitScaleY) * zoomLevel;
-
-            const centerX = (minX + maxX) / 2;
-            const centerY = (minY + maxY) / 2;
-            if (panOffset.x === 0 && panOffset.y === 0) {
-                offsetX = (width / 2) - (centerX * scale);
-                offsetY = (height / 2) + (centerY * scale);
-            }
-        }
-
-        // Draw Origin (0,0) axes lines
-        ctx.strokeStyle = '#334155';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(offsetX - 35, offsetY); ctx.lineTo(offsetX + 35, offsetY);
-        ctx.moveTo(offsetX, offsetY - 35); ctx.lineTo(offsetX, offsetY + 35);
-        ctx.stroke();
-
-        ctx.fillStyle = '#94A3B8';
-        ctx.font = '11px monospace';
-        ctx.fillText('(0,0) WORK ORIGIN', offsetX + 6, offsetY - 6);
-
-        // Render Toolpath Lines if file loaded
-        if (gcodeFile && gcodeFile.lines.length > 0) {
-            ctx.strokeStyle = '#06B6D4';
-            ctx.lineWidth = 2;
-            ctx.beginPath();
-
-            let currX = offsetX;
-            let currY = offsetY;
-            ctx.moveTo(currX, currY);
-
-            gcodeFile.lines.forEach((line) => {
-                const mX = line.match(/X(-?\d+\.?\d*)/i);
-                const mY = line.match(/Y(-?\d+\.?\d*)/i);
-                if (mX) currX = offsetX + (parseFloat(mX[1]) * scale);
-                if (mY) currY = offsetY - (parseFloat(mY[1]) * scale);
-                ctx.lineTo(currX, currY);
-            });
-            ctx.stroke();
-
-            // Render current active tool cursor
-            const toolCanvasX = offsetX + (coords.workX * scale);
-            const toolCanvasY = offsetY - (coords.workY * scale);
-
-            // Active Tool Glow Indicator
-            ctx.fillStyle = '#F59E0B';
-            ctx.beginPath();
-            ctx.arc(toolCanvasX, toolCanvasY, 8, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.strokeStyle = '#FFFFFF';
-            ctx.lineWidth = 2.5;
-            ctx.stroke();
-        } else {
-            const toolCanvasX = offsetX + (coords.workX * scale);
-            const toolCanvasY = offsetY - (coords.workY * scale);
-            ctx.fillStyle = '#06B6D4';
-            ctx.beginPath();
-            ctx.arc(toolCanvasX, toolCanvasY, 7, 0, Math.PI * 2);
-            ctx.fill();
-        }
-    }, [gcodeFile, coords, activeTab, zoomLevel, panOffset]);
-
-    // Execute Custom JavaScript Macro
-    const executeMacro = (macro: Macro) => {
-        addLog(`[Macro Exec] Running: ${macro.name}`, 'sys');
-        try {
-            const sendGcode = (cmd: string) => {
-                addLog(`> ${cmd}`, 'cmd');
-                addLog('ok', 'resp');
-            };
-            const logMessage = (msg: string) => {
-                addLog(`[JS Macro] ${msg}`, 'sys');
-            };
-            const delay = (ms: number) => {
-                addLog(`[JS Macro] Delaying ${ms}ms`, 'sys');
-            };
-            const getCoords = () => coords;
-
-            const runSandbox = new Function('sendGcode', 'logMessage', 'delay', 'getCoords', macro.code);
-            runSandbox(sendGcode, logMessage, delay, getCoords);
-        } catch (err: any) {
-            addLog(`[JS Macro Error] ${err.message}`, 'err');
+    const handlePauseJob = () => {
+        if (jobState === 'RUNNING') {
+            setJobState('PAUSED');
+            setUartLogs(prev => [...prev.slice(-40), '[MGT-CNC] PAUSE command sent (!)', '[GRBL] <Hold:0|MPos:120.4,85.2,12.0>']);
+        } else if (jobState === 'PAUSED') {
+            setJobState('RUNNING');
+            setUartLogs(prev => [...prev.slice(-40), '[MGT-CNC] RESUME command sent (~)', '[GRBL] ok']);
         }
     };
 
-    // Jog Helper
-    const jog = (axis: 'X' | 'Y' | 'Z', direction: '+' | '-') => {
-        const val = direction === '+' ? stepDistance : -stepDistance;
-        const gcode = `$J=G91 ${axis}${val} F${jogFeed}`;
-        addLog(`> ${gcode}`, 'cmd');
-        setCoords(prev => ({
-            ...prev,
-            workX: axis === 'X' ? prev.workX + val : prev.workX,
-            workY: axis === 'Y' ? prev.workY + val : prev.workY,
-            workZ: axis === 'Z' ? prev.workZ + val : prev.workZ,
-        }));
-        addLog('ok', 'resp');
+    const handleStopJob = () => {
+        setJobState('READY');
+        setElapsedSeconds(0);
+        setJobProgress(0);
+        setUartLogs(prev => [...prev.slice(-40), '[MGT-CNC] STOP / ABORT command sent (0x18)', '[GRBL] Grbl 1.1h [\'$\' for help]']);
+        setActivePage('home');
     };
 
-    // Save Macro
-    const handleSaveMacro = (e: React.FormEvent) => {
-        e.preventDefault();
-        if (!newMacroName.trim()) return;
-        if (editingMacro) {
-            setMacros(prev => prev.map(m => m.id === editingMacro.id ? { ...m, name: newMacroName, code: newMacroCode } : m));
-        } else {
-            const newM: Macro = {
-                id: `m_${Date.now()}`,
-                name: newMacroName,
-                code: newMacroCode,
-                color: 'cyan'
-            };
-            setMacros(prev => [...prev, newM]);
-        }
-        setIsMacroModalOpen(false);
-        setEditingMacro(null);
-        setNewMacroName('');
-        setNewMacroCode('');
+    const handleTriggerAlarmSim = () => {
+        setJobState('ERROR');
+        setAlarmReason('Limit switch X-Axis triggered during cutting operation!');
+        setShowErrorModal(true);
+        setUartLogs(prev => [...prev.slice(-40), 'ALARM:1 Hard limit reached. Pn:X', '[GRBL] Machine locked']);
     };
 
-    const copyArduinoCode = () => {
-        navigator.clipboard.writeText(generatedArduinoCode);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
+    const handleResetAlarm = () => {
+        setJobState('READY');
+        setShowErrorModal(false);
+        setUartLogs(prev => [...prev.slice(-40), '[MGT-CNC] Alarm Reset ($X)', '[GRBL] [Caution: Unlocked]']);
     };
 
-    const downloadInoFile = () => {
-        const element = document.createElement('a');
-        const file = new Blob([generatedArduinoCode], { type: 'text/plain' });
-        element.href = URL.createObjectURL(file);
-        element.download = `mgt_cnc_${regForm.deviceId.toLowerCase().replace(/[^a-z0-9]/g, '_')}.ino`;
-        document.body.appendChild(element);
-        element.click();
-        document.body.removeChild(element);
-    };
-
-    const handleRegisterSubmit = (e: React.FormEvent) => {
-        e.preventDefault();
-        setConnectedDevice({
-            deviceId: regForm.deviceId,
-            machineName: regForm.machineName,
-            machineProfile: regForm.machineProfile,
-            status: 'IDLE'
+    const handleJog = (axis: 'X' | 'Y' | 'Z', direction: number) => {
+        setPosition(prev => {
+            const val = prev[axis.toLowerCase() as keyof typeof prev] + (jogStep * direction);
+            return { ...prev, [axis.toLowerCase()]: parseFloat(val.toFixed(3)) };
         });
-        setSavedNotice(true);
-        addLog(`Machine registered & connected: ${regForm.deviceId} (${regForm.machineName})`, 'sys');
-        setTimeout(() => setSavedNotice(false), 3000);
+        setUartLogs(prev => [...prev.slice(-40), `[JOG] $J=G91 G21 ${axis}${jogStep * direction} F${feedRate}`, `[GRBL] ok`]);
     };
 
+    const handleAddMacro = () => {
+        if (!newMacroName || !newMacroCmd) return;
+        const newObj: MacroItem = {
+            id: 'm_' + Date.now(),
+            name: newMacroName.toUpperCase(),
+            command: newMacroCmd,
+            color: 'bg-slate-700 hover:bg-slate-600',
+            icon: '⚡',
+            description: 'Custom macro command'
+        };
+        setMacros([...macros, newObj]);
+        setNewMacroName('');
+        setNewMacroCmd('');
+    };
+
+    // Tech Mode Press & Hold Simulator
+    const startTechHold = () => {
+        if (techUnlocked) {
+            setActivePage('tech');
+            return;
+        }
+        let count = 0;
+        const timer = window.setInterval(() => {
+            count += 10;
+            setTechHoldProgress(count);
+            if (count >= 100) {
+                clearInterval(timer);
+                setTechUnlocked(true);
+                setActivePage('tech');
+                setTechHoldProgress(0);
+            }
+        }, 300);
+        setTechHoldTimer(timer);
+    };
+
+    const cancelTechHold = () => {
+        if (techHoldTimer) {
+            clearInterval(techHoldTimer);
+            setTechHoldTimer(null);
+        }
+        setTechHoldProgress(0);
+    };
+
+    // ------------------------------------------------------------------
+    // RENDER STATUS BADGE COMPONENT
+    // ------------------------------------------------------------------
+    const renderMachineStatusBadge = () => {
+        switch (jobState) {
+            case 'RUNNING':
+                return (
+                    <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-black bg-cyan-500/20 text-cyan-400 border border-cyan-500/40 animate-pulse">
+                        <span className="w-2.5 h-2.5 rounded-full bg-cyan-400"></span> 🟢 CUTTING IN PROGRESS ({jobProgress}%)
+                    </span>
+                );
+            case 'PAUSED':
+                return (
+                    <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-black bg-amber-500/20 text-amber-400 border border-amber-500/40">
+                        <span className="w-2.5 h-2.5 rounded-full bg-amber-400"></span> 🟡 MACHINE PAUSED
+                    </span>
+                );
+            case 'COMPLETED':
+                return (
+                    <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-black bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">
+                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-400"></span> ✅ JOB COMPLETED SUCCESSFULLY
+                    </span>
+                );
+            case 'ERROR':
+                return (
+                    <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-black bg-rose-500/20 text-rose-400 border border-rose-500/40 animate-bounce">
+                        <span className="w-2.5 h-2.5 rounded-full bg-rose-500"></span> ⚠️ MACHINE ALARM / STOPPED
+                    </span>
+                );
+            default:
+                return (
+                    <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-black bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">
+                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-400"></span> 🟢 MACHINE READY
+                    </span>
+                );
+        }
+    };
+
+    // ------------------------------------------------------------------
+    // MAIN COMPONENT JSX RETURN
+    // ------------------------------------------------------------------
     return (
-        <div className="min-h-screen max-h-screen overflow-hidden bg-[#0B0F19] text-slate-100 flex flex-col font-sans select-none">
-            
-            {/* Main Branding Header - MGT-CNC CONTROL */}
-            <header className="bg-[#121824] border-b border-slate-800 px-6 py-2.5 flex flex-wrap justify-between items-center gap-4 shrink-0">
-                <div className="flex items-center gap-4">
-                    <div className="flex items-center gap-2.5">
-                        <Cpu className="w-7 h-7 text-cyan-400" />
-                        <div>
-                            <div className="flex items-center gap-2">
-                                <span className="font-extrabold text-lg tracking-wider text-slate-100">MGT-CNC CONTROL</span>
-                                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-400 border border-cyan-500/30 font-mono uppercase">Pro SaaS</span>
+        <div className="w-full min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans select-none">
+
+            {/* TOP BAR / SAAS HEADER & VIEW TOGGLER */}
+            <div className="bg-slate-900/90 border-b border-slate-800 px-4 py-3 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-30 shadow-lg">
+                <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-cyan-500 to-blue-700 flex items-center justify-center shadow-md shadow-cyan-500/20 font-black text-slate-950 text-lg">
+                        M
+                    </div>
+                    <div>
+                        <div className="flex items-center gap-2">
+                            <h1 className="font-extrabold text-base tracking-wider text-slate-100">MGT-CNC</h1>
+                            <span className="text-[10px] uppercase font-mono px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-300 font-bold border border-cyan-500/30">
+                                Smart Controller v3
+                            </span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 font-mono flex items-center gap-2">
+                            <span>Router 1325 (ESP32-S3)</span>
+                            <span className="text-slate-600">•</span>
+                            <span className="text-emerald-400">GRBL 1.1h</span>
+                        </p>
+                    </div>
+                </div>
+
+                {/* VIEW MODE TOGGLER (3.5" TFT Simulator vs Web Industrial) */}
+                <div className="flex items-center gap-2">
+                    <div className="bg-slate-950 p-1 rounded-lg border border-slate-800 flex items-center gap-1 text-xs">
+                        <button
+                            onClick={() => setViewMode('web')}
+                            className={`px-3 py-1.5 rounded-md font-bold flex items-center gap-1.5 transition-all ${
+                                viewMode === 'web' 
+                                    ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20' 
+                                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                            }`}
+                        >
+                            <Monitor className="w-3.5 h-3.5" />
+                            <span>Web View</span>
+                        </button>
+                        <button
+                            onClick={() => setViewMode('tft35')}
+                            className={`px-3 py-1.5 rounded-md font-bold flex items-center gap-1.5 transition-all ${
+                                viewMode === 'tft35' 
+                                    ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20' 
+                                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                            }`}
+                        >
+                            <Smartphone className="w-3.5 h-3.5" />
+                            <span>TFT 3.5" Touch (480x320)</span>
+                        </button>
+                    </div>
+
+                    <button
+                        onClick={() => setShowArchDocModal(true)}
+                        className="px-3 py-1.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-300 border border-indigo-500/40 text-xs font-bold flex items-center gap-1.5 transition-all"
+                    >
+                        <FileCode className="w-3.5 h-3.5" />
+                        <span>Architecture & Specs</span>
+                    </button>
+
+                    <button
+                        onClick={() => setWizardOpen(true)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold flex items-center gap-1.5 transition-all"
+                    >
+                        <Cpu className="w-3.5 h-3.5 text-cyan-400" />
+                        <span>Firmware Wizard</span>
+                    </button>
+
+                    {/* HARDWARE E-STOP BUTTON */}
+                    <button
+                        onClick={handleTriggerAlarmSim}
+                        className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-black text-xs flex items-center gap-1.5 shadow-lg shadow-rose-600/30 border border-rose-400 transition-all active:scale-95"
+                    >
+                        <ShieldAlert className="w-4 h-4 animate-pulse" />
+                        <span>E-STOP</span>
+                    </button>
+                </div>
+            </div>
+
+            {/* MAIN CONTENT BODY (Rendered based on ViewMode) */}
+            <div className="flex-1 flex flex-col items-center justify-start p-2 sm:p-6 bg-slate-950">
+
+                {/* ---------------------------------------------------------------- */}
+                {/* 3.5 INCH TFT TOUCHSCREEN SIMULATION FRAME (480 x 320 PIXEL MODE) */}
+                {/* ---------------------------------------------------------------- */}
+                {viewMode === 'tft35' ? (
+                    <div className="flex flex-col items-center my-4">
+                        <div className="text-center mb-3">
+                            <span className="text-xs font-mono font-semibold text-cyan-400 bg-cyan-950/80 px-3 py-1 rounded-full border border-cyan-800">
+                                🖥️ Hardware Touchscreen Simulator: ESP32-S3 + TFT_eSPI (480 x 320 Landscape)
+                            </span>
+                        </div>
+
+                        {/* Physical Hardware TFT Bezel */}
+                        <div className="w-[520px] p-4 rounded-3xl bg-gradient-to-b from-slate-800 via-slate-900 to-slate-950 border-4 border-slate-700 shadow-2xl shadow-cyan-950/50 flex flex-col items-center">
+                            {/* Screen Glass Frame with exact 480x320 container */}
+                            <div className="w-[480px] h-[320px] bg-slate-950 rounded-xl border-2 border-slate-800 overflow-hidden flex flex-col relative shadow-inner select-none font-sans">
+
+                                {/* TFT Header Bar (Height 36px) */}
+                                <div className="h-9 bg-slate-900 border-b border-slate-800 px-3 flex items-center justify-between text-xs">
+                                    <div className="font-black text-cyan-400 tracking-wider flex items-center gap-1">
+                                        <span>MGT-CNC</span>
+                                    </div>
+                                    <div className="text-[11px]">
+                                        {renderMachineStatusBadge()}
+                                    </div>
+                                </div>
+
+                                {/* TFT Content Viewport (Height 234px) */}
+                                <div className="flex-1 p-2 bg-slate-950 overflow-y-auto">
+                                    {/* PAGE 1: HOME DASHBOARD (TFT) */}
+                                    {activePage === 'home' && (
+                                        <div className="h-full flex flex-col justify-between p-1">
+                                            <div className="bg-slate-900/90 rounded-lg p-2.5 border border-slate-800 flex items-center justify-between">
+                                                <div>
+                                                    <div className="text-[10px] uppercase font-mono text-slate-400">Machine</div>
+                                                    <div className="text-sm font-extrabold text-white">Router 1325</div>
+                                                    <div className="text-[10px] text-slate-400 mt-1">Last Job: <span className="text-cyan-300 font-mono font-bold">{currentFile.name}</span></div>
+                                                </div>
+                                                <div className="text-right">
+                                                    <div className="text-[10px] uppercase font-mono text-slate-400">Estimated</div>
+                                                    <div className="text-base font-mono font-extrabold text-amber-400">{currentFile.estimatedTime}</div>
+                                                    <div className="text-[10px] text-slate-400 mt-1">{currentFile.lines.toLocaleString()} lines</div>
+                                                </div>
+                                            </div>
+
+                                            {/* Primary Action Touch Buttons (Min 60px Height) */}
+                                            <div className="grid grid-cols-2 gap-2 my-2">
+                                                <button
+                                                    onClick={handleStartClick}
+                                                    className="h-16 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-slate-950 font-black text-base shadow-lg shadow-emerald-500/20 flex items-center justify-center gap-2 active:scale-95 transition-all"
+                                                >
+                                                    <Play className="w-6 h-6 fill-slate-950" />
+                                                    <span>START JOB</span>
+                                                </button>
+
+                                                <button
+                                                    onClick={() => setActivePage('macro')}
+                                                    className="h-16 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/30 font-black text-sm flex items-center justify-center gap-2 active:scale-95 transition-all"
+                                                >
+                                                    <Zap className="w-5 h-5 text-cyan-400" />
+                                                    <span>MACROS</span>
+                                                </button>
+                                            </div>
+
+                                            <div className="flex items-center justify-between px-1 text-[11px] text-slate-400 font-mono">
+                                                <span>SD: READY</span>
+                                                <span>WIFI: 92%</span>
+                                                <span>SPINDLE: READY</span>
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    {/* PAGE 2: FILE MANAGER (TFT) */}
+                                    {activePage === 'files' && (
+                                        <div className="h-full flex flex-col gap-1.5">
+                                            <div className="text-[11px] font-bold text-slate-400 flex items-center justify-between px-1">
+                                                <span>SD CARD G-CODE FILES</span>
+                                                <span>{gcodeFiles.length} FILES</span>
+                                            </div>
+                                            <div className="flex-1 overflow-y-auto space-y-1.5 pr-1">
+                                                {gcodeFiles.map(file => (
+                                                    <div 
+                                                        key={file.id}
+                                                        onClick={() => { setCurrentFile(file); }}
+                                                        className={`p-2 rounded-lg border text-xs flex items-center justify-between cursor-pointer transition-all ${
+                                                            currentFile.id === file.id
+                                                                ? 'bg-cyan-950/60 border-cyan-500 text-white'
+                                                                : 'bg-slate-900/60 border-slate-800 text-slate-300 hover:bg-slate-800'
+                                                        }`}
+                                                    >
+                                                        <div className="flex items-center gap-2">
+                                                            <FileCode className={`w-4 h-4 ${currentFile.id === file.id ? 'text-cyan-400' : 'text-slate-400'}`} />
+                                                            <div>
+                                                                <div className="font-bold">{file.name}</div>
+                                                                <div className="text-[10px] text-slate-400 font-mono">{file.size} • {file.estimatedTime}</div>
+                                                            </div>
+                                                        </div>
+                                                        <button 
+                                                            onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                setCurrentFile(file);
+                                                                handleStartClick();
+                                                            }}
+                                                            className="px-2.5 py-1 rounded-md bg-emerald-600 text-slate-950 font-black text-[10px]"
+                                                        >
+                                                            SELECT
+                                                        </button>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    {/* PAGE 3: RUNNING JOB (TFT) */}
+                                    {activePage === 'running' && (
+                                        <div className="h-full flex flex-col justify-between p-1">
+                                            <div className="bg-slate-900 p-2 rounded-lg border border-slate-800 flex items-center justify-between">
+                                                <div>
+                                                    <div className="text-[10px] text-slate-400 font-mono">FILE:</div>
+                                                    <div className="font-black text-sm text-cyan-300 truncate max-w-[200px]">{currentFile.name}</div>
+                                                </div>
+                                                <div className="text-right">
+                                                    <div className="text-[10px] text-slate-400 font-mono">REMAINING:</div>
+                                                    <div className="font-mono font-bold text-amber-400 text-sm">
+                                                        {formatTime(totalSeconds - elapsedSeconds)}
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            {/* Progress Display */}
+                                            <div className="my-2">
+                                                <div className="flex justify-between items-center text-xs font-mono font-bold mb-1">
+                                                    <span className="text-slate-300">PROGRESS</span>
+                                                    <span className="text-cyan-400 text-base">{jobProgress}%</span>
+                                                </div>
+                                                <div className="w-full bg-slate-900 rounded-full h-5 border border-slate-800 p-0.5 overflow-hidden">
+                                                    <div 
+                                                        className="bg-gradient-to-r from-cyan-500 via-sky-400 to-emerald-400 h-full rounded-full transition-all duration-300 shadow-md shadow-cyan-500/50"
+                                                        style={{ width: `${jobProgress}%` }}
+                                                    ></div>
+                                                </div>
+                                            </div>
+
+                                            {/* Large Touch Control Buttons (60px height) */}
+                                            <div className="grid grid-cols-2 gap-2">
+                                                <button
+                                                    onClick={handlePauseJob}
+                                                    className={`h-14 rounded-xl font-black text-sm flex items-center justify-center gap-1.5 transition-all shadow-md ${
+                                                        jobState === 'PAUSED'
+                                                            ? 'bg-emerald-500 text-slate-950'
+                                                            : 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                                                    }`}
+                                                >
+                                                    {jobState === 'PAUSED' ? <Play className="w-5 h-5 fill-slate-950" /> : <Pause className="w-5 h-5 fill-slate-950" />}
+                                                    <span>{jobState === 'PAUSED' ? 'RESUME' : 'PAUSE'}</span>
+                                                </button>
+
+                                                <button
+                                                    onClick={handleStopJob}
+                                                    className="h-14 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black text-sm flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition-all"
+                                                >
+                                                    <Square className="w-5 h-5 fill-white" />
+                                                    <span>STOP</span>
+                                                </button>
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    {/* PAGE 4: MACRO PANEL (TFT) */}
+                                    {activePage === 'macro' && (
+                                        <div className="h-full flex flex-col justify-between">
+                                            <div className="text-[10px] font-bold text-slate-400 uppercase font-mono px-1">QUICK PRODUCTION MACROS</div>
+                                            <div className="grid grid-cols-2 gap-1.5 my-1">
+                                                {macros.slice(0, 4).map(m => (
+                                                    <button
+                                                        key={m.id}
+                                                        onClick={() => handleExecuteMacro(m)}
+                                                        className={`h-14 rounded-lg text-slate-950 font-black text-xs flex flex-col items-center justify-center shadow transition-all active:scale-95 ${m.color}`}
+                                                    >
+                                                        <span className="text-base">{m.icon}</span>
+                                                        <span className="text-[11px] font-bold">{m.name}</span>
+                                                    </button>
+                                                ))}
+                                            </div>
+                                            {macroNotice && (
+                                                <div className="text-[10px] font-mono text-center text-cyan-300 bg-cyan-950/80 rounded py-1 border border-cyan-800">
+                                                    {macroNotice}
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+
+                                    {/* PAGE 5: TECH MODE (TFT) */}
+                                    {activePage === 'tech' && (
+                                        <div className="h-full flex flex-col justify-between text-xs">
+                                            <div className="bg-slate-900 p-2 rounded border border-slate-800 flex justify-between items-center">
+                                                <span className="font-bold text-amber-400">TECHNICIAN MENU</span>
+                                                <span className="text-[10px] font-mono text-slate-400">ESP32-S3 FreeRTOS</span>
+                                            </div>
+
+                                            {/* Jog Controls */}
+                                            <div className="grid grid-cols-3 gap-1 my-1">
+                                                <button onClick={() => handleJog('Y', 1)} className="p-2 bg-slate-800 hover:bg-slate-700 text-cyan-300 rounded font-bold text-center">Y+</button>
+                                                <button onClick={() => handleJog('Z', 1)} className="p-2 bg-slate-800 hover:bg-slate-700 text-emerald-300 rounded font-bold text-center">Z+</button>
+                                                <button onClick={() => handleJog('X', -1)} className="p-2 bg-slate-800 hover:bg-slate-700 text-cyan-300 rounded font-bold text-center">X-</button>
+                                                <button onClick={() => handleJog('Y', -1)} className="p-2 bg-slate-800 hover:bg-slate-700 text-cyan-300 rounded font-bold text-center">Y-</button>
+                                                <button onClick={() => handleJog('Z', -1)} className="p-2 bg-slate-800 hover:bg-slate-700 text-emerald-300 rounded font-bold text-center">Z-</button>
+                                                <button onClick={() => handleJog('X', 1)} className="p-2 bg-slate-800 hover:bg-slate-700 text-cyan-300 rounded font-bold text-center">X+</button>
+                                            </div>
+
+                                            <div className="flex justify-between items-center text-[10px] font-mono text-slate-400">
+                                                <span>X:{position.x}</span>
+                                                <span>Y:{position.y}</span>
+                                                <span>Z:{position.z}</span>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+
+                                {/* TFT Bottom Navigation Bar (Height 50px - One Screen One Decision) */}
+                                <div className="h-12 bg-slate-900 border-t border-slate-800 grid grid-cols-5 gap-0.5 p-1 text-[10px] font-bold">
+                                    <button
+                                        onClick={() => setActivePage('home')}
+                                        className={`flex flex-col items-center justify-center rounded transition-all ${
+                                            activePage === 'home' ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/40' : 'text-slate-400 hover:text-slate-200'
+                                        }`}
+                                    >
+                                        <Home className="w-4 h-4" />
+                                        <span>HOME</span>
+                                    </button>
+
+                                    <button
+                                        onClick={() => setActivePage('files')}
+                                        className={`flex flex-col items-center justify-center rounded transition-all ${
+                                            activePage === 'files' ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/40' : 'text-slate-400 hover:text-slate-200'
+                                        }`}
+                                    >
+                                        <FolderOpen className="w-4 h-4" />
+                                        <span>FILES</span>
+                                    </button>
+
+                                    <button
+                                        onClick={() => setActivePage('running')}
+                                        className={`flex flex-col items-center justify-center rounded transition-all ${
+                                            activePage === 'running' ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/40' : 'text-slate-400 hover:text-slate-200'
+                                        }`}
+                                    >
+                                        <Play className="w-4 h-4" />
+                                        <span>RUN</span>
+                                    </button>
+
+                                    <button
+                                        onClick={() => setActivePage('macro')}
+                                        className={`flex flex-col items-center justify-center rounded transition-all ${
+                                            activePage === 'macro' ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/40' : 'text-slate-400 hover:text-slate-200'
+                                        }`}
+                                    >
+                                        <Zap className="w-4 h-4" />
+                                        <span>MACRO</span>
+                                    </button>
+
+                                    {/* Tech Mode Hold Button */}
+                                    <button
+                                        onMouseDown={startTechHold}
+                                        onMouseUp={cancelTechHold}
+                                        onMouseLeave={cancelTechHold}
+                                        onTouchStart={startTechHold}
+                                        onTouchEnd={cancelTechHold}
+                                        className={`flex flex-col items-center justify-center rounded relative overflow-hidden transition-all ${
+                                            activePage === 'tech' ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40' : 'text-slate-400 hover:text-slate-200'
+                                        }`}
+                                    >
+                                        {techHoldProgress > 0 && (
+                                            <div 
+                                                className="absolute bottom-0 left-0 bg-amber-500 h-1 transition-all" 
+                                                style={{ width: `${techHoldProgress}%` }}
+                                            ></div>
+                                        )}
+                                        <Wrench className="w-4 h-4" />
+                                        <span>TECH</span>
+                                    </button>
+                                </div>
+                            </div>
+                            <div className="mt-2 text-[10px] text-slate-400 font-mono text-center">
+                                Tip: Hold <b>TECH</b> button for 3s to unlock Technician Mode
                             </div>
                         </div>
                     </div>
+                ) : (
 
-                    <div className="hidden xl:flex items-center gap-2 bg-slate-900 border border-slate-800 px-3 py-1 rounded-lg text-xs">
-                        <span className="text-slate-400">Connected Unit:</span>
-                        <span className="font-mono text-cyan-300 font-bold">{connectedDevice.deviceId}</span>
-                        <span className="text-slate-500">({connectedDevice.machineName})</span>
-                    </div>
-                </div>
+                    /* ---------------------------------------------------------------- */
+                    /* WEB INDUSTRIAL VIEW (FULL RESPONSIVE DASHBOARD MODE)             */
+                    /* ---------------------------------------------------------------- */
+                    <div className="w-full max-w-7xl space-y-6 my-2">
 
-                <div className="flex items-center gap-3">
-                    <button
-                        onClick={() => setActiveTab('firmware')}
-                        className="px-3 py-1.5 bg-gradient-to-r from-cyan-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-slate-950 font-extrabold text-xs rounded-lg flex items-center gap-1.5 transition-all shadow-md shadow-cyan-500/20"
-                    >
-                        <Zap className="w-3.5 h-3.5" /> Registrasi Mesin & Firmware (.INO)
-                    </button>
-
-                    <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 px-3 py-1 rounded-lg">
-                        <span className={`w-2.5 h-2.5 rounded-full ${connectedDevice.status === 'RUNNING' ? 'bg-indigo-400 animate-pulse' : connectedDevice.status === 'ALARM' ? 'bg-rose-500 animate-ping' : 'bg-emerald-400'}`}></span>
-                        <span className="text-xs font-mono font-bold uppercase tracking-wider">{connectedDevice.status}</span>
-                    </div>
-
-                    <button
-                        onClick={() => {
-                            setConnectedDevice(d => ({ ...d, status: 'ALARM' }));
-                            setIsRunning(false);
-                            addLog('!!! EMERGENCY STOP ACTIVATED !!!', 'err');
-                        }}
-                        className="px-4 py-1.5 bg-rose-600 hover:bg-rose-500 text-white font-extrabold text-xs tracking-wider rounded-lg shadow-lg shadow-rose-600/30 flex items-center gap-1.5 uppercase transition-all"
-                    >
-                        <AlertOctagon className="w-4 h-4" /> E-STOP
-                    </button>
-                </div>
-            </header>
-
-            {/* Sub Navigation Bar - Dedicated Menu Items for MGT-CNC */}
-            <nav className="bg-[#0E1420] border-b border-slate-800 px-6 py-1.5 flex flex-wrap justify-between items-center gap-2 text-xs font-semibold shrink-0">
-                <div className="flex items-center gap-1">
-                    <button
-                        onClick={() => setActiveTab('control')}
-                        className={`px-3.5 py-1.5 rounded-lg flex items-center gap-2 transition-all ${activeTab === 'control' ? 'bg-cyan-500 text-slate-950 font-bold shadow-md shadow-cyan-500/20' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'}`}
-                    >
-                        <Compass className="w-4 h-4" /> Control & Visualizer
-                    </button>
-                    <button
-                        onClick={() => setActiveTab('gcode')}
-                        className={`px-3.5 py-1.5 rounded-lg flex items-center gap-2 transition-all ${activeTab === 'gcode' ? 'bg-cyan-500 text-slate-950 font-bold shadow-md shadow-cyan-500/20' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'}`}
-                    >
-                        <FileCode className="w-4 h-4" /> G-Code Editor & Preview
-                    </button>
-                    <button
-                        onClick={() => setActiveTab('macros')}
-                        className={`px-3.5 py-1.5 rounded-lg flex items-center gap-2 transition-all ${activeTab === 'macros' ? 'bg-cyan-500 text-slate-950 font-bold shadow-md shadow-cyan-500/20' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'}`}
-                    >
-                        <Code2 className="w-4 h-4" /> JavaScript Macros ({macros.length})
-                    </button>
-
-                    <button
-                        onClick={() => setActiveTab('firmware')}
-                        className={`px-3.5 py-1.5 rounded-lg flex items-center gap-2 transition-all ${activeTab === 'firmware' ? 'bg-gradient-to-r from-cyan-500 to-indigo-600 text-slate-950 font-extrabold shadow-md shadow-cyan-500/20' : 'text-cyan-400 hover:bg-slate-800/80 border border-cyan-500/30'}`}
-                    >
-                        <Zap className="w-4 h-4 text-cyan-300" /> ⚡ Registrasi Mesin & Firmware (.INO)
-                    </button>
-
-                    <button
-                        onClick={() => setActiveTab('settings')}
-                        className={`px-3.5 py-1.5 rounded-lg flex items-center gap-2 transition-all ${activeTab === 'settings' ? 'bg-cyan-500 text-slate-950 font-bold shadow-md shadow-cyan-500/20' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'}`}
-                    >
-                        <Sliders className="w-4 h-4" /> Calibration & Settings
-                    </button>
-                </div>
-
-                <div className="flex items-center gap-3">
-                    <a
-                        href="/dashboard"
-                        className="px-3 py-1 text-slate-400 hover:text-cyan-300 flex items-center gap-1.5 transition-colors border border-slate-800 rounded-lg bg-slate-900/50 text-[11px]"
-                    >
-                        <LayoutDashboard className="w-3.5 h-3.5 text-cyan-400" /> Segmen B: IoT Dashboard &rarr;
-                    </a>
-                </div>
-            </nav>
-
-            {/* TAB CONTENT 1: CONTROL & EXPANDED 2D VISUALIZER (Main 8-Col / 4-Col Layout) */}
-            {activeTab === 'control' && (
-                <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 overflow-hidden">
-
-                    {/* LEFT PANEL: EXPANDED 2D TOOLPATH VISUALIZER WORKSPACE (8 COLS FOR WIDER CANVAS) */}
-                    <div className={`${isCanvasExpanded ? 'fixed inset-0 z-50 p-6 bg-[#070B12] flex flex-col' : 'lg:col-span-8 flex flex-col gap-3 h-full overflow-hidden'}`}>
-
-                        {/* Top Action Bar: Open G-Code File & Execution Buttons */}
-                        <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 flex flex-wrap justify-between items-center gap-2 shrink-0">
-                            <div className="flex items-center gap-2">
-                                <label className="px-4 py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs rounded-lg cursor-pointer flex items-center gap-2 transition-all shadow-md shadow-cyan-500/20">
-                                    <Upload className="w-4 h-4" /> Buka File G-Code
-                                    <input type="file" accept=".gcode,.nc,.tap,.txt" onChange={handleFileUpload} className="hidden" />
-                                </label>
-                                {gcodeFile && (
-                                    <span className="text-xs font-mono text-slate-300 bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-lg truncate max-w-[220px]">
-                                        {gcodeFile.name}
-                                    </span>
-                                )}
-                            </div>
-
-                            {/* Play / Pause / Stop Controls */}
-                            <div className="flex items-center gap-2">
-                                {!isRunning ? (
-                                    <button
-                                        disabled={!gcodeFile}
-                                        onClick={() => {
-                                            if (!gcodeFile) return;
-                                            setIsRunning(true);
-                                            setIsPaused(false);
-                                            setConnectedDevice(d => ({ ...d, status: 'RUNNING' }));
-                                            addLog(`Starting Job: ${gcodeFile.name}`, 'sys');
-                                        }}
-                                        className="px-5 py-2 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-extrabold text-xs rounded-lg flex items-center gap-1.5 shadow-md shadow-emerald-500/20 uppercase transition-all"
-                                    >
-                                        <Play className="w-4 h-4 fill-slate-950" /> Run Job
-                                    </button>
-                                ) : (
-                                    <button
-                                        onClick={() => {
-                                            setIsPaused(!isPaused);
-                                            setConnectedDevice(d => ({ ...d, status: !isPaused ? 'PAUSED' : 'RUNNING' }));
-                                            addLog(isPaused ? 'Job Resumed' : 'Job Paused', 'sys');
-                                        }}
-                                        className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg flex items-center gap-1.5 uppercase transition-all"
-                                    >
-                                        <Pause className="w-4 h-4 fill-slate-950" /> {isPaused ? 'Resume' : 'Pause'}
-                                    </button>
-                                )}
+                        {/* NAV TAB BAR FOR WEB VIEW */}
+                        <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900 p-2 rounded-2xl border border-slate-800 shadow-lg">
+                            <div className="flex flex-wrap gap-2">
+                                <button
+                                    onClick={() => setActivePage('home')}
+                                    className={`px-5 py-2.5 rounded-xl font-extrabold text-sm flex items-center gap-2 transition-all ${
+                                        activePage === 'home' 
+                                            ? 'bg-cyan-500 text-slate-950 shadow-lg shadow-cyan-500/20' 
+                                            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                                    }`}
+                                >
+                                    <Home className="w-4 h-4" />
+                                    <span>HOME DASHBOARD</span>
+                                </button>
 
                                 <button
-                                    disabled={!isRunning && !isPaused}
-                                    onClick={() => {
-                                        setIsRunning(false);
-                                        setIsPaused(false);
-                                        setConnectedDevice(d => ({ ...d, status: 'IDLE' }));
-                                        addLog('Job Aborted by Operator.', 'err');
-                                    }}
-                                    className="px-4 py-2 bg-slate-800 hover:bg-rose-950 text-rose-400 disabled:opacity-50 border border-slate-700 hover:border-rose-800 font-bold text-xs rounded-lg flex items-center gap-1.5 uppercase transition-all"
+                                    onClick={() => setActivePage('files')}
+                                    className={`px-5 py-2.5 rounded-xl font-extrabold text-sm flex items-center gap-2 transition-all ${
+                                        activePage === 'files' 
+                                            ? 'bg-cyan-500 text-slate-950 shadow-lg shadow-cyan-500/20' 
+                                            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                                    }`}
                                 >
-                                    <Square className="w-4 h-4 fill-rose-400" /> Abort
+                                    <FolderOpen className="w-4 h-4" />
+                                    <span>FILE MANAGER</span>
                                 </button>
+
+                                <button
+                                    onClick={() => setActivePage('running')}
+                                    className={`px-5 py-2.5 rounded-xl font-extrabold text-sm flex items-center gap-2 transition-all ${
+                                        activePage === 'running' 
+                                            ? 'bg-cyan-500 text-slate-950 shadow-lg shadow-cyan-500/20' 
+                                            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                                    }`}
+                                >
+                                    <Play className="w-4 h-4" />
+                                    <span>RUNNING JOB</span>
+                                </button>
+
+                                <button
+                                    onClick={() => setActivePage('macro')}
+                                    className={`px-5 py-2.5 rounded-xl font-extrabold text-sm flex items-center gap-2 transition-all ${
+                                        activePage === 'macro' 
+                                            ? 'bg-cyan-500 text-slate-950 shadow-lg shadow-cyan-500/20' 
+                                            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                                    }`}
+                                >
+                                    <Zap className="w-4 h-4" />
+                                    <span>MACRO PANEL</span>
+                                </button>
+
+                                <button
+                                    onMouseDown={startTechHold}
+                                    onMouseUp={cancelTechHold}
+                                    onMouseLeave={cancelTechHold}
+                                    onTouchStart={startTechHold}
+                                    onTouchEnd={cancelTechHold}
+                                    className={`px-5 py-2.5 rounded-xl font-extrabold text-sm flex items-center gap-2 relative overflow-hidden transition-all ${
+                                        activePage === 'tech' 
+                                            ? 'bg-amber-500 text-slate-950 shadow-lg shadow-amber-500/20' 
+                                            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                                    }`}
+                                >
+                                    {techHoldProgress > 0 && (
+                                        <div 
+                                            className="absolute bottom-0 left-0 bg-amber-400 h-1 transition-all" 
+                                            style={{ width: `${techHoldProgress}%` }}
+                                        ></div>
+                                    )}
+                                    <Wrench className="w-4 h-4" />
+                                    <span>TECH MODE {techUnlocked ? '(UNLOCKED)' : '(HOLD 3S)'}</span>
+                                </button>
+                            </div>
+
+                            <div className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-slate-400">
+                                {renderMachineStatusBadge()}
                             </div>
                         </div>
 
-                        {/* Active Job Progress Banner */}
-                        {gcodeFile && (
-                            <div className="bg-slate-950 border border-cyan-500/30 rounded-xl p-2.5 px-4 flex items-center justify-between shrink-0">
-                                <div className="flex items-center gap-3">
-                                    <div className={`p-2 rounded-lg ${isRunning ? 'bg-indigo-500/20 text-indigo-400 animate-pulse' : 'bg-slate-800 text-slate-400'}`}>
-                                        <Activity className="w-4 h-4" />
-                                    </div>
+                        {/* PAGE 1: HOME DASHBOARD (WEB VIEW) */}
+                        {activePage === 'home' && (
+                            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+
+                                {/* LEFT MAIN CARD: MACHINE READY & PRIMARY ACTION */}
+                                <div className="lg:col-span-2 bg-slate-900/90 rounded-3xl p-6 border border-slate-800 shadow-xl flex flex-col justify-between gap-6">
                                     <div>
-                                        <div className="text-xs font-bold text-slate-200 flex items-center gap-2">
-                                            <span>Progress: <span className="font-mono text-cyan-400">{Math.round((currentLineIndex / gcodeFile.lines.length) * 100)}%</span></span>
-                                            <span className="text-slate-500">|</span>
-                                            <span className="text-slate-400 font-mono text-[11px]">Baris {currentLineIndex + 1} / {gcodeFile.lines.length}</span>
+                                        <div className="flex items-center justify-between mb-4">
+                                            <span className="text-xs font-mono font-bold text-cyan-400 uppercase tracking-widest bg-cyan-950/80 px-3 py-1 rounded-full border border-cyan-800">
+                                                PHILOSOPHY: ONE SCREEN ONE DECISION
+                                            </span>
+                                            <span className="text-xs font-mono text-slate-400">Target Display: 3.5" TFT LVGL</span>
                                         </div>
-                                        <p className="text-[11px] font-mono text-cyan-300/90 truncate max-w-[380px]">
-                                            {gcodeFile.lines[currentLineIndex] || 'G-Code Ready'}
+
+                                        <h2 className="text-2xl sm:text-3xl font-black text-white tracking-wide">
+                                            MGT-CNC SMART CONTROLLER
+                                        </h2>
+                                        <p className="text-sm text-slate-400 mt-1">
+                                            "CNC yang mudah digunakan seperti printer. Bebas laptop & terminal rumit."
+                                        </p>
+                                    </div>
+
+                                    {/* LAST JOB HIGHLIGHT CARD */}
+                                    <div className="bg-slate-950/80 rounded-2xl p-5 border border-slate-800/80 flex flex-col sm:flex-row items-center justify-between gap-4">
+                                        <div className="flex items-center gap-4">
+                                            <div className="w-14 h-14 rounded-2xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400">
+                                                <FileCode className="w-8 h-8" />
+                                            </div>
+                                            <div>
+                                                <div className="text-xs font-mono text-slate-400 uppercase">Selected Job</div>
+                                                <div className="text-xl font-extrabold text-white">{currentFile.name}</div>
+                                                <div className="text-xs text-slate-400 mt-0.5">
+                                                    Material: <span className="text-slate-200">{currentFile.material}</span> • Tool: <span className="text-slate-200">{currentFile.tool}</span>
+                                                </div>
+                                            </div>
+                                        </div>
+
+                                        <div className="text-right sm:border-l sm:border-slate-800 sm:pl-6">
+                                            <div className="text-xs font-mono text-slate-400 uppercase">Estimated Runtime</div>
+                                            <div className="text-2xl font-black font-mono text-amber-400">{currentFile.estimatedTime}</div>
+                                            <div className="text-xs text-slate-500 mt-0.5">{currentFile.lines.toLocaleString()} G-code lines</div>
+                                        </div>
+                                    </div>
+
+                                    {/* BIG PRIMARY TOUCH BUTTONS (Min 60px height touch targets) */}
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                        <button
+                                            onClick={handleStartClick}
+                                            className="h-20 rounded-2xl bg-gradient-to-r from-emerald-500 via-teal-400 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-slate-950 font-black text-xl shadow-xl shadow-emerald-500/25 flex items-center justify-center gap-3 transition-all transform hover:scale-[1.02] active:scale-95 border border-emerald-300/40"
+                                        >
+                                            <Play className="w-8 h-8 fill-slate-950" />
+                                            <span>START JOB NOW</span>
+                                        </button>
+
+                                        <button
+                                            onClick={() => setActivePage('macro')}
+                                            className="h-20 rounded-2xl bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/30 font-black text-lg shadow-lg flex items-center justify-center gap-3 transition-all transform hover:scale-[1.02] active:scale-95"
+                                        >
+                                            <Zap className="w-7 h-7 text-cyan-400" />
+                                            <span>MACRO SHORTCUTS</span>
+                                        </button>
+                                    </div>
+
+                                    {/* CLEAN DESIGN RULE BANNER */}
+                                    <div className="p-4 rounded-xl bg-slate-950 border border-slate-800/60 text-xs text-slate-400 flex items-center gap-3">
+                                        <Info className="w-5 h-5 text-cyan-400 shrink-0" />
+                                        <span>
+                                            <b>Operator Clean Design:</b> Parameter teknis rumit (UART log, Baudrate, Feedrate override, Raw G-code stream) disembunyikan dari layar Home ini agar operator bisa memproses kerjaan kurang dari 5 menit.
+                                        </span>
+                                    </div>
+                                </div>
+
+                                {/* RIGHT SIDEBAR: COMMERCIAL PRODUCT HIGHLIGHTS & MAINTENANCE */}
+                                <div className="space-y-6">
+
+                                    {/* MACHINE IDENTITY CARD */}
+                                    <div className="bg-slate-900/90 rounded-3xl p-5 border border-slate-800 shadow-xl space-y-4">
+                                        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                                            <h3 className="font-extrabold text-sm text-slate-200 flex items-center gap-2">
+                                                <Cpu className="w-4 h-4 text-cyan-400" />
+                                                <span>MACHINE IDENTITY</span>
+                                            </h3>
+                                            <span className="text-[10px] font-mono bg-emerald-500/10 text-emerald-400 px-2 py-0.5 rounded border border-emerald-500/30">
+                                                Industrial Cert
+                                            </span>
+                                        </div>
+
+                                        <div className="space-y-2.5 text-xs font-mono">
+                                            <div className="flex justify-between">
+                                                <span className="text-slate-400">Model:</span>
+                                                <span className="font-bold text-white">MGT Router 1325</span>
+                                            </div>
+                                            <div className="flex justify-between">
+                                                <span className="text-slate-400">Serial No:</span>
+                                                <span className="font-bold text-cyan-300">MGT-1325-PRO-9842</span>
+                                            </div>
+                                            <div className="flex justify-between">
+                                                <span className="text-slate-400">Firmware:</span>
+                                                <span className="font-bold text-amber-400">v3.0.0-LVGL (FreeRTOS)</span>
+                                            </div>
+                                            <div className="flex justify-between">
+                                                <span className="text-slate-400">Controller:</span>
+                                                <span className="font-bold text-emerald-400">ESP32-S3 N16R8</span>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    {/* MAINTENANCE REMINDER CARD */}
+                                    <div className="bg-slate-900/90 rounded-3xl p-5 border border-slate-800 shadow-xl space-y-4">
+                                        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                                            <h3 className="font-extrabold text-sm text-slate-200 flex items-center gap-2">
+                                                <Wrench className="w-4 h-4 text-amber-400" />
+                                                <span>MAINTENANCE REMINDERS</span>
+                                            </h3>
+                                            <span className="text-[10px] font-mono text-amber-400">Due Soon</span>
+                                        </div>
+
+                                        {/* Spindle Cleaning */}
+                                        <div className="space-y-1.5">
+                                            <div className="flex justify-between text-xs">
+                                                <span className="text-slate-300 font-bold">Spindle Cleaning & Collet</span>
+                                                <span className="font-mono text-amber-400">{spindleHours} / 50 hrs</span>
+                                            </div>
+                                            <div className="w-full bg-slate-950 rounded-full h-2 border border-slate-800 overflow-hidden">
+                                                <div className="bg-amber-400 h-full rounded-full" style={{ width: `${(spindleHours / 50) * 100}%` }}></div>
+                                            </div>
+                                        </div>
+
+                                        {/* Axis Lubrication */}
+                                        <div className="space-y-1.5">
+                                            <div className="flex justify-between text-xs">
+                                                <span className="text-slate-300 font-bold">Linear Rail Lubrication</span>
+                                                <span className="font-mono text-emerald-400">{leadScrewHours} / 100 hrs</span>
+                                            </div>
+                                            <div className="w-full bg-slate-950 rounded-full h-2 border border-slate-800 overflow-hidden">
+                                                <div className="bg-emerald-400 h-full rounded-full" style={{ width: `${(leadScrewHours / 100) * 100}%` }}></div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* PAGE 2: FILE MANAGER (WEB VIEW) */}
+                        {activePage === 'files' && (
+                            <div className="bg-slate-900/90 rounded-3xl p-6 border border-slate-800 shadow-xl space-y-6">
+                                <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
+                                    <div>
+                                        <h2 className="text-xl font-extrabold text-white flex items-center gap-2">
+                                            <FolderOpen className="w-6 h-6 text-cyan-400" />
+                                            <span>SD CARD G-CODE FILE MANAGER</span>
+                                        </h2>
+                                        <p className="text-xs text-slate-400 mt-1">
+                                            Pilih file yang ingin dieksekusi oleh mesin. Setiap file dilengkapi estimasi waktu & spesifikasi tool.
+                                        </p>
+                                    </div>
+                                    <button 
+                                        onClick={() => setUartLogs(prev => [...prev, '[SD] Uploading file from Web Dashboard...'])}
+                                        className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/30 rounded-xl font-bold text-xs flex items-center gap-2"
+                                    >
+                                        <Download className="w-4 h-4" />
+                                        <span>UPLOAD NEW G-CODE</span>
+                                    </button>
+                                </div>
+
+                                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                                    {gcodeFiles.map(file => (
+                                        <div
+                                            key={file.id}
+                                            className={`p-5 rounded-2xl border transition-all flex flex-col justify-between gap-4 ${
+                                                currentFile.id === file.id
+                                                    ? 'bg-slate-950 border-cyan-500 shadow-lg shadow-cyan-500/10'
+                                                    : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
+                                            }`}
+                                        >
+                                            <div className="flex items-start justify-between gap-2">
+                                                <div className="flex items-center gap-3">
+                                                    <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/20 flex items-center justify-center text-cyan-400 font-bold">
+                                                        NC
+                                                    </div>
+                                                    <div>
+                                                        <h4 className="font-extrabold text-base text-white">{file.name}</h4>
+                                                        <span className="text-xs font-mono text-slate-400">{file.size} • {file.lines.toLocaleString()} lines</span>
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            <div className="bg-slate-900/80 p-3 rounded-xl border border-slate-800 text-xs space-y-1 font-mono">
+                                                <div className="flex justify-between">
+                                                    <span className="text-slate-400">Est. Time:</span>
+                                                    <span className="text-amber-400 font-bold">{file.estimatedTime}</span>
+                                                </div>
+                                                <div className="flex justify-between">
+                                                    <span className="text-slate-400">Material:</span>
+                                                    <span className="text-slate-200">{file.material}</span>
+                                                </div>
+                                                <div className="flex justify-between">
+                                                    <span className="text-slate-400">Recommended Tool:</span>
+                                                    <span className="text-cyan-300">{file.tool}</span>
+                                                </div>
+                                            </div>
+
+                                            <div className="flex items-center justify-between gap-2 pt-2">
+                                                <button
+                                                    onClick={() => {
+                                                        setCurrentFile(file);
+                                                        handleStartClick();
+                                                    }}
+                                                    className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-sm shadow-md flex items-center justify-center gap-2"
+                                                >
+                                                    <Play className="w-4 h-4 fill-slate-950" />
+                                                    <span>SELECT & START</span>
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+
+                        {/* PAGE 3: RUNNING JOB (WEB VIEW) */}
+                        {activePage === 'running' && (
+                            <div className="bg-slate-900/90 rounded-3xl p-6 border border-slate-800 shadow-xl space-y-6">
+                                <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
+                                    <div>
+                                        <div className="text-xs font-mono text-slate-400 uppercase">ACTIVE JOB MONITOR</div>
+                                        <h2 className="text-2xl font-black text-white flex items-center gap-3 mt-1">
+                                            <span>{currentFile.name}</span>
+                                            {renderMachineStatusBadge()}
+                                        </h2>
+                                    </div>
+
+                                    <div className="text-right font-mono">
+                                        <div className="text-xs text-slate-400">ELAPSED / TOTAL</div>
+                                        <div className="text-xl font-bold text-amber-400">
+                                            {formatTime(elapsedSeconds)} / {currentFile.estimatedTime}
+                                        </div>
+                                    </div>
+                                </div>
+
+                                {/* PROGRESS BAR DISPLAY */}
+                                <div className="space-y-3 bg-slate-950 p-6 rounded-2xl border border-slate-800">
+                                    <div className="flex justify-between items-center text-sm font-mono font-bold">
+                                        <span className="text-slate-300">CUTTING PROGRESS</span>
+                                        <span className="text-cyan-400 text-2xl font-black">{jobProgress}%</span>
+                                    </div>
+                                    <div className="w-full bg-slate-900 rounded-full h-8 border border-slate-800 p-1 overflow-hidden shadow-inner">
+                                        <div 
+                                            className="bg-gradient-to-r from-cyan-500 via-sky-400 to-emerald-400 h-full rounded-full transition-all duration-300 shadow-lg shadow-cyan-500/40 flex items-center justify-end pr-3 text-[10px] font-mono font-black text-slate-950"
+                                            style={{ width: `${jobProgress}%` }}
+                                        >
+                                            {jobProgress > 10 && `${jobProgress}%`}
+                                        </div>
+                                    </div>
+                                </div>
+
+                                {/* LARGE TOUCH CONTROL BUTTONS */}
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <button
+                                        onClick={handlePauseJob}
+                                        className={`h-20 rounded-2xl font-black text-xl flex items-center justify-center gap-3 transition-all shadow-xl active:scale-95 ${
+                                            jobState === 'PAUSED'
+                                                ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                                                : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                                        }`}
+                                    >
+                                        {jobState === 'PAUSED' ? <Play className="w-8 h-8 fill-slate-950" /> : <Pause className="w-8 h-8 fill-slate-950" />}
+                                        <span>{jobState === 'PAUSED' ? 'RESUME JOB' : 'PAUSE JOB'}</span>
+                                    </button>
+
+                                    <button
+                                        onClick={handleStopJob}
+                                        className="h-20 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white font-black text-xl flex items-center justify-center gap-3 shadow-xl active:scale-95 transition-all"
+                                    >
+                                        <Square className="w-8 h-8 fill-white" />
+                                        <span>ABORT & STOP</span>
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* PAGE 4: MACRO PANEL (WEB VIEW) */}
+                        {activePage === 'macro' && (
+                            <div className="bg-slate-900/90 rounded-3xl p-6 border border-slate-800 shadow-xl space-y-6">
+                                <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
+                                    <div>
+                                        <h2 className="text-xl font-extrabold text-white flex items-center gap-2">
+                                            <Zap className="w-6 h-6 text-cyan-400" />
+                                            <span>PRODUCTION MACRO SHORTCUTS</span>
+                                        </h2>
+                                        <p className="text-xs text-slate-400 mt-1">
+                                            Tombol otomatisasi sekali tekan untuk mempercepat operasional workshop.
                                         </p>
                                     </div>
                                 </div>
 
-                                <div className="flex items-center gap-2">
-                                    <span className="text-[11px] font-mono font-bold px-3 py-1 rounded bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">
-                                        Speed Override: {feedOverride}%
-                                    </span>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                                    {macros.map(m => (
+                                        <button
+                                            key={m.id}
+                                            onClick={() => handleExecuteMacro(m)}
+                                            className={`p-5 rounded-2xl text-slate-950 font-black flex flex-col justify-between gap-3 shadow-lg transition-all transform hover:scale-[1.02] active:scale-95 ${m.color}`}
+                                        >
+                                            <div className="flex items-center justify-between w-full">
+                                                <span className="text-3xl">{m.icon}</span>
+                                                <span className="text-[10px] font-mono px-2 py-0.5 bg-black/30 text-white rounded">
+                                                    G-CODE
+                                                </span>
+                                            </div>
+                                            <div className="text-left">
+                                                <div className="text-lg font-black tracking-wide text-white">{m.name}</div>
+                                                <div className="text-xs text-white/80 font-mono mt-0.5">{m.command}</div>
+                                            </div>
+                                        </button>
+                                    ))}
+                                </div>
+
+                                {/* DESKTOP MACRO CREATOR */}
+                                <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-3">
+                                    <h3 className="text-sm font-bold text-slate-200 flex items-center gap-2">
+                                        <Plus className="w-4 h-4 text-cyan-400" />
+                                        <span>CREATE CUSTOM MACRO (WEB CONFIGURATOR)</span>
+                                    </h3>
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                        <input 
+                                            type="text" 
+                                            placeholder="Macro Name (e.g. DUST ON)" 
+                                            value={newMacroName} 
+                                            onChange={e => setNewMacroName(e.target.value)} 
+                                            className="px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white font-bold"
+                                        />
+                                        <input 
+                                            type="text" 
+                                            placeholder="G-Code Command (e.g. M8)" 
+                                            value={newMacroCmd} 
+                                            onChange={e => setNewMacroCmd(e.target.value)} 
+                                            className="px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white font-mono"
+                                        />
+                                        <button 
+                                            onClick={handleAddMacro}
+                                            className="py-2 px-4 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-extrabold text-xs"
+                                        >
+                                            SAVE MACRO
+                                        </button>
+                                    </div>
                                 </div>
                             </div>
                         )}
 
-                        {/* HIGH-SPACE 2D TOOLPATH VISUALIZER CANVAS */}
-                        <div className="bg-[#121824] border border-slate-800 rounded-xl p-3.5 flex flex-col flex-1 relative overflow-hidden shadow-2xl">
-                            
-                            {/* Visualizer Canvas Top Header Controls */}
-                            <div className="flex justify-between items-center mb-2 shrink-0">
-                                <div className="flex items-center gap-3">
-                                    <span className="text-xs font-extrabold text-cyan-400 uppercase tracking-wider flex items-center gap-1.5">
-                                        <Compass className="w-4 h-4 text-cyan-400" /> 2D Toolpath Visualizer (Space Luas & Expanded View)
+                        {/* PAGE 5: TECH MODE (WEB VIEW) */}
+                        {activePage === 'tech' && (
+                            <div className="bg-slate-900/90 rounded-3xl p-6 border border-slate-800 shadow-xl space-y-6">
+                                <div className="flex items-center justify-between border-b border-slate-800 pb-4">
+                                    <div>
+                                        <div className="text-xs font-mono text-amber-400 uppercase font-bold">HIDDEN TECHNICIAN MENU</div>
+                                        <h2 className="text-2xl font-black text-white flex items-center gap-2 mt-0.5">
+                                            <Wrench className="w-6 h-6 text-amber-400" />
+                                            <span>TECH MODE & CALIBRATION</span>
+                                        </h2>
+                                    </div>
+                                    <span className="px-3 py-1 bg-amber-500/20 text-amber-400 rounded-full font-mono text-xs font-bold border border-amber-500/40">
+                                        🔒 HOLD 3S UNLOCKED
                                     </span>
-                                    {mouseCoords && (
-                                        <span className="text-[11px] font-mono text-slate-400 bg-slate-950 px-2.5 py-0.5 rounded border border-slate-800">
-                                            Cursor: X: <strong className="text-cyan-300">{mouseCoords.x.toFixed(1)}</strong> mm | Y: <strong className="text-emerald-300">{mouseCoords.y.toFixed(1)}</strong> mm
-                                        </span>
-                                    )}
                                 </div>
 
-                                <div className="flex items-center gap-2">
-                                    <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 p-1 rounded-lg">
-                                        <button onClick={() => setZoomLevel(z => Math.max(0.5, z - 0.25))} className="p-1 hover:bg-slate-800 rounded text-slate-300" title="Zoom Out">
-                                            <ZoomOut className="w-4 h-4" />
-                                        </button>
-                                        <span className="text-xs font-mono text-cyan-400 w-12 text-center font-bold">{Math.round(zoomLevel * 100)}%</span>
-                                        <button onClick={() => setZoomLevel(z => Math.min(4.0, z + 0.25))} className="p-1 hover:bg-slate-800 rounded text-slate-300" title="Zoom In">
-                                            <ZoomIn className="w-4 h-4" />
-                                        </button>
-                                        <button 
-                                            onClick={() => { setZoomLevel(1.0); setPanOffset({ x: 0, y: 0 }); }} 
-                                            className="p-1 hover:bg-slate-800 rounded text-cyan-400 ml-1" 
-                                            title="Reset Pan & Zoom"
-                                        >
-                                            <RotateCcw className="w-3.5 h-3.5" />
-                                        </button>
+                                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+
+                                    {/* JOGGING & ZEROING CONTROLLER */}
+                                    <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-4">
+                                        <h3 className="text-sm font-extrabold text-slate-200">MANUAL JOGGING CONTROLLER</h3>
+                                        <div className="grid grid-cols-3 gap-2">
+                                            <div></div>
+                                            <button onClick={() => handleJog('Y', 1)} className="py-3 bg-slate-800 hover:bg-slate-700 text-cyan-300 font-extrabold rounded-xl text-sm">Y+</button>
+                                            <div></div>
+                                            <button onClick={() => handleJog('X', -1)} className="py-3 bg-slate-800 hover:bg-slate-700 text-cyan-300 font-extrabold rounded-xl text-sm">X-</button>
+                                            <button onClick={() => handleJog('Y', -1)} className="py-3 bg-slate-800 hover:bg-slate-700 text-cyan-300 font-extrabold rounded-xl text-sm">Y-</button>
+                                            <button onClick={() => handleJog('X', 1)} className="py-3 bg-slate-800 hover:bg-slate-700 text-cyan-300 font-extrabold rounded-xl text-sm">X+</button>
+                                        </div>
+
+                                        <div className="grid grid-cols-2 gap-2 pt-2">
+                                            <button onClick={() => handleJog('Z', 1)} className="py-2.5 bg-slate-800 hover:bg-slate-700 text-emerald-300 font-extrabold rounded-xl text-xs">Z+ (RAISE)</button>
+                                            <button onClick={() => handleJog('Z', -1)} className="py-2.5 bg-slate-800 hover:bg-slate-700 text-emerald-300 font-extrabold rounded-xl text-xs">Z- (LOWER)</button>
+                                        </div>
                                     </div>
 
-                                    {/* Dedicated FULLSCREEN / EXPAND SPACE BUTTON */}
-                                    <button
-                                        onClick={() => setIsCanvasExpanded(!isCanvasExpanded)}
-                                        className={`px-3 py-1.5 rounded-lg font-extrabold text-xs flex items-center gap-1.5 transition-all ${isCanvasExpanded ? 'bg-rose-600 text-white' : 'bg-cyan-500 hover:bg-cyan-400 text-slate-950 shadow-md shadow-cyan-500/20'}`}
-                                    >
-                                        {isCanvasExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-                                        {isCanvasExpanded ? 'Kecilkan View' : '🔍 Perluas Space Canvas'}
-                                    </button>
-                                </div>
-                            </div>
+                                    {/* LIVE UART CONSOLE */}
+                                    <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 flex flex-col justify-between gap-3">
+                                        <h3 className="text-sm font-extrabold text-slate-200 flex items-center gap-2">
+                                            <Terminal className="w-4 h-4 text-emerald-400" />
+                                            <span>LIVE UART & GRBL LOG STREAM</span>
+                                        </h3>
 
-                            {/* Canvas Container: High Height (Min 340px up to 550px) */}
-                            <div className="flex-1 w-full relative min-h-[340px] cursor-grab active:cursor-grabbing">
-                                <canvas
-                                    ref={canvasRef}
-                                    onMouseDown={handleMouseDown}
-                                    onMouseMove={handleMouseMove}
-                                    onMouseUp={handleMouseUp}
-                                    onMouseLeave={handleMouseUp}
-                                    className="w-full h-full absolute inset-0 rounded-xl bg-[#070B12] border border-slate-900"
-                                />
-
-                                {/* Pan Hint Overlay */}
-                                <div className="absolute bottom-3 left-3 pointer-events-none bg-slate-950/80 border border-slate-800/80 backdrop-blur px-2.5 py-1 rounded-lg text-[10px] font-mono text-slate-400 flex items-center gap-1.5">
-                                    <Move className="w-3 h-3 text-cyan-400" /> Click & Drag mouse untuk Pan pergeseran tampilan
-                                </div>
-                            </div>
-
-                            {/* Feed Rate Override Controls Bar */}
-                            <div className="mt-3 bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 flex flex-wrap justify-between items-center gap-2 shrink-0">
-                                <div className="flex items-center gap-2">
-                                    <Gauge className="w-4 h-4 text-cyan-400" />
-                                    <span className="text-xs font-bold text-slate-300">Feed Rate Speed Override: <span className="font-mono text-cyan-400">{feedOverride}%</span></span>
-                                </div>
-
-                                <div className="flex items-center gap-1.5">
-                                    <button
-                                        onClick={() => changeFeedOverride(feedOverride - 10)}
-                                        className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono font-bold rounded-lg"
-                                    >
-                                        -10%
-                                    </button>
-                                    {[50, 100, 150, 200].map(pct => (
-                                        <button
-                                            key={pct}
-                                            onClick={() => changeFeedOverride(pct)}
-                                            className={`px-3 py-1 rounded-lg text-xs font-mono font-bold transition-all ${feedOverride === pct ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
-                                        >
-                                            {pct}%
-                                        </button>
-                                    ))}
-                                    <button
-                                        onClick={() => changeFeedOverride(feedOverride + 10)}
-                                        className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono font-bold rounded-lg"
-                                    >
-                                        +10%
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-
-                        {/* Real-time Serial Terminal / Console */}
-                        {!isCanvasExpanded && (
-                            <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 flex flex-col h-40 shrink-0">
-                                <div className="flex justify-between items-center mb-1 text-xs font-bold text-slate-400 uppercase tracking-wider shrink-0">
-                                    <span className="flex items-center gap-1.5"><Terminal className="w-3.5 h-3.5 text-cyan-400" /> Serial Console Output Terminal</span>
-                                    <button onClick={() => setLogs([])} className="hover:text-slate-200 text-[11px]">Clear</button>
-                                </div>
-
-                                <div 
-                                    ref={terminalScrollRef}
-                                    className="flex-1 bg-[#090D16] border border-slate-900 rounded-lg p-2.5 font-mono text-[11px] overflow-y-auto space-y-1"
-                                >
-                                    {logs.map((log, i) => (
-                                        <div
-                                            key={i}
-                                            className={`${log.type === 'cmd' ? 'text-cyan-300 font-semibold' :
-                                                log.type === 'resp' ? 'text-emerald-400' :
-                                                    log.type === 'err' ? 'text-rose-400 font-bold' : 'text-slate-400'}`}
-                                        >
-                                            {log.text}
+                                        <div className="bg-black p-3 rounded-xl border border-slate-800 font-mono text-[11px] text-emerald-400 h-40 overflow-y-auto space-y-1">
+                                            {uartLogs.map((log, idx) => (
+                                                <div key={idx}>{log}</div>
+                                            ))}
                                         </div>
-                                    ))}
-                                </div>
 
-                                <form onSubmit={handleSendCommand} className="mt-1.5 flex gap-2 shrink-0">
-                                    <input
-                                        type="text"
-                                        placeholder="Ketik perintah GRBL (mis. $H, $X, G0 X0 Y0, M3 S1000)..."
-                                        value={commandInput}
-                                        onChange={e => setCommandInput(e.target.value)}
-                                        className="flex-1 bg-[#090D16] border border-slate-800 rounded-lg px-3 py-1 text-xs text-slate-200 font-mono focus:outline-none focus:border-cyan-500"
-                                    />
-                                    <button type="submit" className="px-3.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs rounded-lg border border-slate-700">
-                                        Send
-                                    </button>
-                                </form>
+                                        <div className="flex gap-2">
+                                            <input 
+                                                type="text" 
+                                                placeholder="Send raw G-code / command (e.g. $$ or $X)..." 
+                                                value={customGCodeCmd} 
+                                                onChange={e => setCustomGCodeCmd(e.target.value)} 
+                                                onKeyDown={e => {
+                                                    if (e.key === 'Enter' && customGCodeCmd) {
+                                                        setUartLogs(prev => [...prev, `> ${customGCodeCmd}`, '[GRBL] ok']);
+                                                        setCustomGCodeCmd('');
+                                                    }
+                                                }}
+                                                className="flex-1 px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white font-mono"
+                                            />
+                                            <button 
+                                                onClick={() => {
+                                                    if (customGCodeCmd) {
+                                                        setUartLogs(prev => [...prev, `> ${customGCodeCmd}`, '[GRBL] ok']);
+                                                        setCustomGCodeCmd('');
+                                                    }
+                                                }}
+                                                className="px-4 py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs rounded-xl"
+                                            >
+                                                SEND
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
                             </div>
                         )}
                     </div>
+                )}
+            </div>
 
-                    {/* RIGHT PANEL: DRO + JOG + MACROS (4 COLS FOR CLEAN SIDE PANEL) */}
-                    {!isCanvasExpanded && (
-                        <div className="lg:col-span-4 flex flex-col gap-3 h-full overflow-y-auto pr-1">
-
-                            {/* Digital Readout (DRO) */}
-                            <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 shrink-0">
-                                <div className="flex justify-between items-center mb-2.5">
-                                    <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Digital Read Out (DRO)</span>
-                                    <div className="flex gap-2">
-                                        <button onClick={() => addLog('> $H (Homing)', 'cmd')} className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-cyan-400 border border-slate-700 text-xs font-bold rounded flex items-center gap-1">
-                                            <Home className="w-3.5 h-3.5" /> $H Home
-                                        </button>
-                                        <button onClick={() => addLog('> $X (Unlock)', 'cmd')} className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 text-xs font-bold rounded flex items-center gap-1">
-                                            <Unlock className="w-3.5 h-3.5" /> $X Unlock
-                                        </button>
-                                    </div>
-                                </div>
-
-                                <div className="space-y-2 font-mono">
-                                    <div className="bg-[#090D16] border border-slate-900 rounded-lg p-2 flex justify-between items-center">
-                                        <span className="text-cyan-400 font-extrabold text-base w-8">X</span>
-                                        <div className="text-right">
-                                            <div className="text-xl font-extrabold text-slate-100 tracking-tight">{coords.workX.toFixed(3)} <span className="text-xs text-slate-500">mm</span></div>
-                                        </div>
-                                        <button onClick={() => setCoords(c => ({ ...c, workX: 0 }))} className="px-2 py-1 bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-slate-300 text-[11px] font-bold rounded border border-slate-700">
-                                            Zero X
-                                        </button>
-                                    </div>
-
-                                    <div className="bg-[#090D16] border border-slate-900 rounded-lg p-2 flex justify-between items-center">
-                                        <span className="text-emerald-400 font-extrabold text-base w-8">Y</span>
-                                        <div className="text-right">
-                                            <div className="text-xl font-extrabold text-slate-100 tracking-tight">{coords.workY.toFixed(3)} <span className="text-xs text-slate-500">mm</span></div>
-                                        </div>
-                                        <button onClick={() => setCoords(c => ({ ...c, workY: 0 }))} className="px-2 py-1 bg-slate-800 hover:bg-emerald-500 hover:text-slate-950 text-slate-300 text-[11px] font-bold rounded border border-slate-700">
-                                            Zero Y
-                                        </button>
-                                    </div>
-
-                                    <div className="bg-[#090D16] border border-slate-900 rounded-lg p-2 flex justify-between items-center">
-                                        <span className="text-amber-400 font-extrabold text-base w-8">Z</span>
-                                        <div className="text-right">
-                                            <div className="text-xl font-extrabold text-slate-100 tracking-tight">{coords.workZ.toFixed(3)} <span className="text-xs text-slate-500">mm</span></div>
-                                        </div>
-                                        <button onClick={() => setCoords(c => ({ ...c, workZ: 0 }))} className="px-2 py-1 bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-slate-300 text-[11px] font-bold rounded border border-slate-700">
-                                            Zero Z
-                                        </button>
-                                    </div>
-                                </div>
-                            </div>
-
-                            {/* Jog Controls */}
-                            <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 shrink-0">
-                                <div className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">Jog Control Pad</div>
-
-                                <div className="flex justify-between items-center bg-slate-950 p-1.5 rounded-lg border border-slate-800 mb-3">
-                                    <span className="text-[11px] text-slate-400 font-semibold">Step (mm):</span>
-                                    <div className="flex gap-1">
-                                        {[0.1, 1, 10, 100].map(dist => (
-                                            <button
-                                                key={dist}
-                                                onClick={() => setStepDistance(dist)}
-                                                className={`px-2 py-0.5 rounded text-xs font-mono font-bold transition-all ${stepDistance === dist ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
-                                            >
-                                                {dist}
-                                            </button>
-                                        ))}
-                                    </div>
-                                </div>
-
-                                <div className="grid grid-cols-3 gap-2 max-w-[220px] mx-auto">
-                                    <div></div>
-                                    <button onClick={() => jog('Y', '+')} className="py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-400 font-extrabold rounded-lg text-sm">Y+</button>
-                                    <div></div>
-
-                                    <button onClick={() => jog('X', '-')} className="py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-400 font-extrabold rounded-lg text-sm">X-</button>
-                                    <button onClick={() => setCoords(c => ({ ...c, workX: 0, workY: 0, workZ: 0 }))} className="py-2.5 bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold rounded-lg text-xs">XY 0</button>
-                                    <button onClick={() => jog('X', '+')} className="py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-400 font-extrabold rounded-lg text-sm">X+</button>
-
-                                    <div></div>
-                                    <button onClick={() => jog('Y', '-')} className="py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-400 font-extrabold rounded-lg text-sm">Y-</button>
-                                    <div></div>
-                                </div>
-
-                                <div className="flex gap-2 mt-3 pt-2 border-t border-slate-800">
-                                    <button onClick={() => jog('Z', '+')} className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-400 font-extrabold rounded-lg text-xs">
-                                        Z+ Up ({stepDistance}mm)
-                                    </button>
-                                    <button onClick={() => jog('Z', '-')} className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-400 font-extrabold rounded-lg text-xs">
-                                        Z- Down ({stepDistance}mm)
-                                    </button>
-                                </div>
-                            </div>
-
-                            {/* Custom JavaScript Macro Buttons Manager */}
-                            <div className="bg-[#121824] border border-slate-800 rounded-xl p-3 flex-1 flex flex-col min-h-[160px]">
-                                <div className="flex justify-between items-center mb-2 shrink-0">
-                                    <span className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                                        <Code2 className="w-3.5 h-3.5 text-cyan-400" /> Custom JavaScript Macros
-                                    </span>
-                                    <button
-                                        onClick={() => {
-                                            setEditingMacro(null);
-                                            setNewMacroName('');
-                                            setNewMacroCode('// Tulis script macro JavaScript Anda:\nsendGcode("G90 G0 X10 Y10");\nlogMessage("Macro executed successfully!");');
-                                            setIsMacroModalOpen(true);
-                                        }}
-                                        className="px-2 py-0.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] rounded flex items-center gap-1 shadow-md shadow-cyan-500/20"
-                                    >
-                                        <Plus className="w-3 h-3" /> Add Macro
-                                    </button>
-                                </div>
-
-                                <div className="grid grid-cols-2 gap-2 flex-1 overflow-y-auto">
-                                    {macros.map(m => (
-                                        <div
-                                            key={m.id}
-                                            className="bg-[#090D16] border border-slate-800 hover:border-slate-700 rounded-lg p-2 flex flex-col justify-between"
-                                        >
-                                            <div className="flex justify-between items-start mb-1">
-                                                <span className="font-bold text-[11px] text-slate-200 truncate">{m.name}</span>
-                                                <button
-                                                    onClick={() => setMacros(prev => prev.filter(x => x.id !== m.id))}
-                                                    className="text-slate-500 hover:text-rose-400 ml-1"
-                                                >
-                                                    <Trash2 className="w-3 h-3" />
-                                                </button>
-                                            </div>
-                                            <button
-                                                onClick={() => executeMacro(m)}
-                                                className="w-full py-1 bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-cyan-300 font-mono font-bold text-[10px] rounded transition-all flex items-center justify-center gap-1 border border-slate-700 mt-1"
-                                            >
-                                                <Play className="w-3 h-3" /> Run Macro
-                                            </button>
-                                        </div>
-                                    ))}
-                                </div>
+            {/* ------------------------------------------------------------------ */}
+            {/* SAFETY UX MODAL: START CONFIRMATION                                */}
+            {/* ------------------------------------------------------------------ */}
+            {showStartConfirmation && (
+                <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+                    <div className="bg-slate-900 border-2 border-emerald-500 rounded-3xl max-w-lg w-full p-6 space-y-5 shadow-2xl animate-in fade-in zoom-in duration-200">
+                        <div className="flex items-center gap-3 text-emerald-400 border-b border-slate-800 pb-3">
+                            <CheckCircle2 className="w-8 h-8" />
+                            <div>
+                                <h3 className="text-xl font-black text-white">READY TO CUT?</h3>
+                                <p className="text-xs text-slate-400">Konfirmasi keselamatan sebelum menyalakan spindle.</p>
                             </div>
                         </div>
-                    )}
-                </div>
-            )}
 
-            {/* TAB CONTENT 2: G-CODE EDITOR & PREVIEW */}
-            {activeTab === 'gcode' && (
-                <div className="flex-1 p-4 flex flex-col gap-3 overflow-hidden">
-                    <div className="bg-[#121824] border border-slate-800 rounded-xl p-4 flex flex-col flex-1 overflow-hidden">
-                        <div className="flex justify-between items-center mb-3 shrink-0">
-                            <div>
-                                <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                                    <FileCode className="w-5 h-5 text-cyan-400" /> G-Code Line Editor & Inspection
-                                </h2>
-                                <p className="text-xs text-slate-400">Analisis dan periksa setiap instruksi baris G-Code sebelum dieksekusi oleh mesin CNC.</p>
-                            </div>
-                            <label className="px-3.5 py-1.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs rounded-lg cursor-pointer flex items-center gap-2">
-                                <Upload className="w-4 h-4" /> Load G-Code File
-                                <input type="file" accept=".gcode,.nc,.tap,.txt" onChange={handleFileUpload} className="hidden" />
+                        <div className="bg-slate-950 p-4 rounded-2xl border border-slate-800 space-y-2 text-xs font-mono">
+                            <div className="flex justify-between"><span className="text-slate-400">File Name:</span><span className="font-bold text-white">{currentFile.name}</span></div>
+                            <div className="flex justify-between"><span className="text-slate-400">Material:</span><span className="text-cyan-300 font-bold">{currentFile.material}</span></div>
+                            <div className="flex justify-between"><span className="text-slate-400">Tool Needed:</span><span className="text-amber-300 font-bold">{currentFile.tool}</span></div>
+                            <div className="flex justify-between"><span className="text-slate-400">Est. Time:</span><span className="text-emerald-400 font-bold">{currentFile.estimatedTime}</span></div>
+                        </div>
+
+                        <div className="space-y-2 text-xs">
+                            <div className="font-bold text-slate-200">Safety Checklist:</div>
+                            <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                                <input type="checkbox" checked={safetyChecklist.clamping} onChange={e => setSafetyChecklist({...safetyChecklist, clamping: e.target.checked})} className="rounded text-cyan-500" />
+                                <span>Benda kerja sudah dijepit kencang (Workpiece clamped securely)</span>
+                            </label>
+                            <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                                <input type="checkbox" checked={safetyChecklist.dustExtractor} onChange={e => setSafetyChecklist({...safetyChecklist, dustExtractor: e.target.checked})} className="rounded text-cyan-500" />
+                                <span>Dust Extractor / Kaca mata keselamatan siap</span>
                             </label>
                         </div>
 
-                        {gcodeFile ? (
-                            <div className="bg-[#090D16] border border-slate-900 rounded-xl p-3 font-mono text-xs text-cyan-300 flex-1 overflow-y-auto">
-                                {gcodeFile.lines.map((line, idx) => (
-                                    <div key={idx} className={`py-0.5 px-2 rounded flex gap-4 ${idx === currentLineIndex ? 'bg-cyan-500/20 text-cyan-200 font-bold' : 'hover:bg-slate-900'}`}>
-                                        <span className="text-slate-600 w-12 text-right select-none">{idx + 1}</span>
-                                        <span>{line}</span>
-                                    </div>
-                                ))}
-                            </div>
-                        ) : (
-                            <div className="flex flex-col items-center justify-center flex-1 py-16 text-slate-500 border border-dashed border-slate-800 rounded-xl">
-                                <FileCode className="w-10 h-10 mb-2 text-slate-700" />
-                                <p className="text-xs font-semibold">Belum ada file G-Code yang dimuat.</p>
-                                <p className="text-[11px] text-slate-600 mt-0.5">Klik button "Load G-Code File" di atas untuk membuka file .gcode atau .nc.</p>
-                            </div>
-                        )}
+                        <div className="grid grid-cols-2 gap-3 pt-2">
+                            <button
+                                onClick={() => setShowStartConfirmation(false)}
+                                className="py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-extrabold text-sm"
+                            >
+                                CANCEL
+                            </button>
+                            <button
+                                onClick={confirmAndStartJob}
+                                className="py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm shadow-lg shadow-emerald-500/20 flex items-center justify-center gap-2"
+                            >
+                                <Play className="w-5 h-5 fill-slate-950" />
+                                <span>START CUTTING</span>
+                            </button>
+                        </div>
                     </div>
                 </div>
             )}
 
-            {/* TAB CONTENT 3: JAVASCRIPT MACROS MANAGER */}
-            {activeTab === 'macros' && (
-                <div className="flex-1 p-4 flex flex-col gap-3 overflow-y-auto">
-                    <div className="bg-[#121824] border border-slate-800 rounded-xl p-5">
-                        <div className="flex justify-between items-center mb-4">
+            {/* ------------------------------------------------------------------ */}
+            {/* SAFETY UX MODAL: ERROR / ALARM MANAGEMENT                        */}
+            {/* ------------------------------------------------------------------ */}
+            {showErrorModal && (
+                <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+                    <div className="bg-slate-900 border-2 border-rose-500 rounded-3xl max-w-lg w-full p-6 space-y-5 shadow-2xl">
+                        <div className="flex items-center gap-3 text-rose-500 border-b border-slate-800 pb-3">
+                            <AlertTriangle className="w-8 h-8 animate-bounce" />
                             <div>
-                                <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                                    <Code2 className="w-5 h-5 text-cyan-400" /> Custom JavaScript Macro Library
+                                <h3 className="text-xl font-black text-white">⚠️ MACHINE STOPPED</h3>
+                                <p className="text-xs text-rose-400 font-mono">Alarm Status Activated</p>
+                            </div>
+                        </div>
+
+                        <div className="bg-slate-950 p-4 rounded-2xl border border-slate-800 space-y-2 text-xs">
+                            <div className="font-bold text-rose-300">Possible Causes:</div>
+                            <ul className="list-disc list-inside text-slate-300 space-y-1">
+                                <li>Limit switch triggered on X/Y/Z axis</li>
+                                <li>Emergency stop hardware button pressed</li>
+                                <li>Serial communication dropped</li>
+                            </ul>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-3 pt-2">
+                            <button
+                                onClick={() => setShowErrorModal(false)}
+                                className="py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-extrabold text-sm"
+                            >
+                                CLOSE
+                            </button>
+                            <button
+                                onClick={handleResetAlarm}
+                                className="py-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black text-sm shadow-lg shadow-rose-600/30 flex items-center justify-center gap-2"
+                            >
+                                <Unlock className="w-4 h-4" />
+                                <span>RESET ALARM ($X)</span>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* ------------------------------------------------------------------ */}
+            {/* ARCHITECTURE & SPECS SPECIFICATION MODAL                           */}
+            {/* ------------------------------------------------------------------ */}
+            {showArchDocModal && (
+                <div className="fixed inset-0 bg-black/85 backdrop-blur-md z-50 flex items-center justify-center p-4 overflow-y-auto">
+                    <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-4xl w-full p-6 space-y-6 shadow-2xl my-8">
+                        <div className="flex items-center justify-between border-b border-slate-800 pb-4">
+                            <div>
+                                <h2 className="text-xl font-black text-white flex items-center gap-2">
+                                    <FileCode className="w-6 h-6 text-cyan-400" />
+                                    <span>MGT-CNC MASTER ARCHITECTURE & LVGL SPECS</span>
                                 </h2>
-                                <p className="text-xs text-slate-400">Buat script otomatisasi kustom berbasis JavaScript untuk menyederhanakan tugas berulang.</p>
+                                <p className="text-xs text-slate-400 mt-1">Dokumentasi lengkap LVGL, ESP32-S3 FreeRTOS, G-Code & Macro Engine</p>
                             </div>
-                            <button
-                                onClick={() => {
-                                    setEditingMacro(null);
-                                    setNewMacroName('');
-                                    setNewMacroCode('// Tulis script macro JavaScript Anda:\nsendGcode("G90 G0 X10 Y10");\nlogMessage("Macro executed successfully!");');
-                                    setIsMacroModalOpen(true);
-                                }}
-                                className="px-3.5 py-1.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs rounded-lg flex items-center gap-2 shadow-md shadow-cyan-500/20"
+                            <button 
+                                onClick={() => setShowArchDocModal(false)}
+                                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs rounded-xl"
                             >
-                                <Plus className="w-4 h-4" /> Buat Macro Baru
+                                CLOSE
                             </button>
                         </div>
 
-                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                            {macros.map(m => (
-                                <div key={m.id} className="bg-[#090D16] border border-slate-800 rounded-xl p-4 flex flex-col justify-between space-y-3">
-                                    <div>
-                                        <div className="flex justify-between items-start mb-2">
-                                            <h3 className="font-bold text-xs text-slate-100">{m.name}</h3>
-                                            <button onClick={() => setMacros(prev => prev.filter(x => x.id !== m.id))} className="text-slate-500 hover:text-rose-400">
-                                                <Trash2 className="w-3.5 h-3.5" />
-                                            </button>
-                                        </div>
-                                        <pre className="bg-slate-950 p-2.5 rounded-lg text-[11px] font-mono text-cyan-300 max-h-28 overflow-y-auto whitespace-pre-wrap border border-slate-900">
-                                            {m.code}
-                                        </pre>
-                                    </div>
+                        <div className="space-y-6 text-xs text-slate-300 max-h-[70vh] overflow-y-auto pr-2">
+                            {/* LVGL IMPLEMENTATION PLAN */}
+                            <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-3">
+                                <h3 className="text-sm font-extrabold text-cyan-400">1. LVGL 8.x C++ Implementation Code (ESP32-S3 + TFT_eSPI)</h3>
+                                <pre className="bg-slate-900 p-4 rounded-xl text-[11px] font-mono text-emerald-400 overflow-x-auto border border-slate-800">
+{`// LVGL 8.3 UI Code Snippet for MGT-CNC 3.5" (480x320)
+#include <lvgl.h>
+#include <TFT_eSPI.h>
 
-                                    <button
-                                        onClick={() => executeMacro(m)}
-                                        className="w-full py-1.5 bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-cyan-300 font-bold text-xs rounded-lg transition-all flex items-center justify-center gap-2 border border-slate-700"
-                                    >
-                                        <Play className="w-3.5 h-3.5" /> Eksekusi JS Macro
-                                    </button>
+void create_home_screen() {
+    lv_obj_t * scr = lv_obj_create(NULL);
+    lv_scr_load(scr);
+
+    // Title Badge
+    lv_obj_t * label_status = lv_label_create(scr);
+    lv_label_set_text(label_status, "MGT-CNC  🟢 MACHINE READY");
+    lv_obj_align(label_status, LV_ALIGN_TOP_LEFT, 15, 10);
+
+    // Big Start Button (Minimum 60px height touch target)
+    lv_obj_t * btn_start = lv_btn_create(scr);
+    lv_obj_set_size(btn_start, 210, 75);
+    lv_obj_align(btn_start, LV_ALIGN_CENTER, -110, 20);
+    lv_obj_set_style_bg_color(btn_start, lv_palette_main(LV_PALETTE_GREEN), 0);
+
+    lv_obj_t * lbl_start = lv_label_create(btn_start);
+    lv_label_set_text(lbl_start, "🚀 START JOB");
+    lv_obj_center(lbl_start);
+}`}
+                                </pre>
+                            </div>
+
+                            {/* G-CODE & MACRO ENGINE */}
+                            <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-3">
+                                <h3 className="text-sm font-extrabold text-cyan-400">2. G-Code & Macro Engine Architecture</h3>
+                                <p>ESP32-S3 bertindak sebagai Smart Sender dengan antrean FreeRTOS queue:</p>
+                                <div className="p-3 bg-slate-900 rounded-xl font-mono text-[11px] text-amber-300">
+                                    SD Card (/GCODE/file.nc) ➔ Line Buffer (256B) ➔ Command Queue (16 Tasks) ➔ UART (43/44) ➔ GRBL Motion Controller
                                 </div>
-                            ))}
+                            </div>
                         </div>
                     </div>
                 </div>
             )}
 
-            {/* TAB CONTENT 4: DEDICATED MACHINE REGISTRATION & AUTO-FIRMWARE GENERATOR WORKSPACE */}
-            {activeTab === 'firmware' && (
-                <div className="flex-1 p-4 overflow-y-auto">
-                    <div className="max-w-7xl mx-auto space-y-4">
-                        
-                        <div className="bg-gradient-to-r from-slate-900 via-cyan-950/40 to-slate-900 border border-cyan-500/30 p-5 rounded-2xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-                            <div className="flex items-center gap-4">
-                                <div className="p-3.5 bg-cyan-500/20 text-cyan-400 rounded-xl border border-cyan-500/30">
-                                    <Cpu className="w-7 h-7" />
-                                </div>
-                                <div>
-                                    <h2 className="text-lg font-extrabold text-slate-100 flex items-center gap-2">
-                                        Form Registrasi Mesin & Live Firmware Generator (.INO)
-                                    </h2>
-                                    <p className="text-xs text-slate-400">
-                                        Konfigurasi identitas unik mesin CNC, spesifikasi motor, dan secara otomatis generate kode C++/Arduino IDE yang konsisten tanpa edit manual.
-                                    </p>
-                                </div>
-                            </div>
-
-                            {savedNotice && (
-                                <div className="px-4 py-2 bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 rounded-xl text-xs font-bold flex items-center gap-2 animate-bounce">
-                                    <CheckCircle2 className="w-4 h-4 text-emerald-400" /> Mesin Berhasil Terhubung & Didaftarkan!
-                                </div>
-                            )}
-                        </div>
-
-                        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                            
-                            <div className="lg:col-span-5 bg-[#121824] border border-slate-800 rounded-2xl p-5 space-y-4">
-                                <h3 className="text-xs font-extrabold text-cyan-400 uppercase tracking-wider flex items-center gap-2 pb-2 border-b border-slate-800">
-                                    <Settings className="w-4 h-4" /> 1. Parameter Identitas & Spesifikasi Mesin
-                                </h3>
-
-                                <form onSubmit={handleRegisterSubmit} className="space-y-3.5 text-xs">
-                                    <div>
-                                        <div className="flex justify-between items-center mb-1">
-                                            <label className="font-semibold text-slate-300">Device ID (Unique Hardware ID)</label>
-                                            <button
-                                                type="button"
-                                                onClick={() => setRegForm({ ...regForm, deviceId: `MGT-CNC-ESP32-${Math.floor(1000 + Math.random() * 9000)}` })}
-                                                className="text-[10px] text-cyan-400 hover:underline flex items-center gap-1"
-                                            >
-                                                <RefreshCw className="w-2.5 h-2.5" /> Randomize ID
-                                            </button>
-                                        </div>
-                                        <input
-                                            type="text"
-                                            required
-                                            value={regForm.deviceId}
-                                            onChange={e => setRegForm({ ...regForm, deviceId: e.target.value })}
-                                            className="w-full bg-[#090D16] border border-slate-800 rounded-lg px-3 py-2 text-cyan-300 font-mono text-xs focus:outline-none focus:border-cyan-500"
-                                        />
-                                    </div>
-
-                                    <div>
-                                        <label className="block font-semibold text-slate-300 mb-1">Nama Mesin</label>
-                                        <input
-                                            type="text"
-                                            required
-                                            value={regForm.machineName}
-                                            onChange={e => setRegForm({ ...regForm, machineName: e.target.value })}
-                                            className="w-full bg-[#090D16] border border-slate-800 rounded-lg px-3 py-2 text-slate-100 text-xs focus:outline-none focus:border-cyan-500"
-                                        />
-                                    </div>
-
-                                    <div className="grid grid-cols-2 gap-2">
-                                        <div>
-                                            <label className="block font-semibold text-slate-300 mb-1">Profil Kinematis</label>
-                                            <select
-                                                value={regForm.machineProfile}
-                                                onChange={e => setRegForm({ ...regForm, machineProfile: e.target.value })}
-                                                className="w-full bg-[#090D16] border border-slate-800 rounded-lg px-2 py-2 text-slate-200 text-xs focus:outline-none focus:border-cyan-500"
-                                            >
-                                                <option value="3-Axis CNC Router">3-Axis CNC Router</option>
-                                                <option value="Laser Engraver 40W">Laser Engraver 40W</option>
-                                                <option value="Plasma Cutter CNC">Plasma Cutter CNC</option>
-                                                <option value="PCB Precision Milling">PCB Precision Milling</option>
-                                            </select>
-                                        </div>
-
-                                        <div>
-                                            <label className="block font-semibold text-slate-300 mb-1">Kategori Workload</label>
-                                            <select
-                                                value={regForm.category}
-                                                onChange={e => setRegForm({ ...regForm, category: e.target.value })}
-                                                className="w-full bg-[#090D16] border border-slate-800 rounded-lg px-2 py-2 text-slate-200 text-xs focus:outline-none focus:border-cyan-500"
-                                            >
-                                                <option value="Woodworking & MDF">Woodworking & MDF</option>
-                                                <option value="PCB Electronics">PCB Electronics</option>
-                                                <option value="Metalwork">Metalwork (Aluminum)</option>
-                                                <option value="Prototyping & Acrylic">Prototyping & Acrylic</option>
-                                            </select>
-                                        </div>
-                                    </div>
-
-                                    <div className="grid grid-cols-2 gap-2">
-                                        <div>
-                                            <label className="block font-semibold text-slate-300 mb-1">Baud Rate</label>
-                                            <select
-                                                value={regForm.baudRate}
-                                                onChange={e => setRegForm({ ...regForm, baudRate: Number(e.target.value) })}
-                                                className="w-full bg-[#090D16] border border-slate-800 rounded-lg px-2 py-2 text-slate-200 text-xs font-mono"
-                                            >
-                                                <option value={115200}>115200 Baud</option>
-                                                <option value={250000}>250000 Baud</option>
-                                                <option value={57600}>57600 Baud</option>
-                                            </select>
-                                        </div>
-
-                                        <div>
-                                            <label className="block font-semibold text-slate-300 mb-1">Controller Type</label>
-                                            <select
-                                                value={regForm.controllerType}
-                                                onChange={e => setRegForm({ ...regForm, controllerType: e.target.value })}
-                                                className="w-full bg-[#090D16] border border-slate-800 rounded-lg px-2 py-2 text-slate-200 text-xs font-mono"
-                                            >
-                                                <option value="GRBL 1.1h">GRBL 1.1h</option>
-                                                <option value="GrblHAL (32-bit)">GrblHAL (32-bit)</option>
-                                                <option value="FluidNC">FluidNC</option>
-                                            </select>
-                                        </div>
-                                    </div>
-
-                                    <div className="bg-[#090D16] p-3 rounded-xl border border-slate-800/80 space-y-2">
-                                        <label className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">Resolusi Motor Stepper (Steps / mm)</label>
-                                        <div className="grid grid-cols-3 gap-2">
-                                            <div>
-                                                <span className="text-[10px] text-cyan-400 block mb-0.5">X Axis</span>
-                                                <input
-                                                    type="number"
-                                                    value={regForm.stepX}
-                                                    onChange={e => setRegForm({ ...regForm, stepX: Number(e.target.value) })}
-                                                    className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
-                                                />
-                                            </div>
-                                            <div>
-                                                <span className="text-[10px] text-emerald-400 block mb-0.5">Y Axis</span>
-                                                <input
-                                                    type="number"
-                                                    value={regForm.stepY}
-                                                    onChange={e => setRegForm({ ...regForm, stepY: Number(e.target.value) })}
-                                                    className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
-                                                />
-                                            </div>
-                                            <div>
-                                                <span className="text-[10px] text-amber-400 block mb-0.5">Z Axis</span>
-                                                <input
-                                                    type="number"
-                                                    value={regForm.stepZ}
-                                                    onChange={e => setRegForm({ ...regForm, stepZ: Number(e.target.value) })}
-                                                    className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-slate-100 font-mono text-xs"
-                                                />
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    <div className="grid grid-cols-2 gap-2">
-                                        <div>
-                                            <label className="block font-semibold text-slate-300 mb-1">WiFi SSID</label>
-                                            <input
-                                                type="text"
-                                                value={regForm.wifiSsid}
-                                                onChange={e => setRegForm({ ...regForm, wifiSsid: e.target.value })}
-                                                className="w-full bg-[#090D16] border border-slate-800 rounded-lg px-3 py-1.5 text-slate-200 text-xs"
-                                            />
-                                        </div>
-                                        <div>
-                                            <label className="block font-semibold text-slate-300 mb-1">WiFi Password</label>
-                                            <input
-                                                type="password"
-                                                value={regForm.wifiPassword}
-                                                onChange={e => setRegForm({ ...regForm, wifiPassword: e.target.value })}
-                                                className="w-full bg-[#090D16] border border-slate-800 rounded-lg px-3 py-1.5 text-slate-200 text-xs"
-                                            />
-                                        </div>
-                                    </div>
-
-                                    <button
-                                        type="submit"
-                                        className="w-full py-2.5 bg-gradient-to-r from-cyan-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-slate-950 font-extrabold text-xs rounded-xl shadow-lg shadow-cyan-500/20 transition-all uppercase tracking-wider flex items-center justify-center gap-2"
-                                    >
-                                        <CheckCircle2 className="w-4 h-4" /> Simpan & Hubungkan Mesin
-                                    </button>
-                                </form>
-                            </div>
-
-                            <div className="lg:col-span-7 bg-[#121824] border border-slate-800 rounded-2xl p-5 flex flex-col justify-between space-y-3">
-                                <div>
-                                    <div className="flex flex-wrap justify-between items-center mb-3 gap-2">
-                                        <h3 className="text-xs font-extrabold text-cyan-400 uppercase tracking-wider flex items-center gap-2">
-                                            <FileCode className="w-4 h-4" /> 2. Real-Time Generated Arduino IDE Firmware (.INO)
-                                        </h3>
-                                        
-                                        <div className="flex gap-2">
-                                            <button
-                                                onClick={copyArduinoCode}
-                                                className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-semibold border border-slate-700 flex items-center gap-1.5 transition-all"
-                                            >
-                                                {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                                                {copied ? 'Terkopi!' : 'Salin Kode'}
-                                            </button>
-
-                                            <button
-                                                onClick={downloadInoFile}
-                                                className="px-4 py-1 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-md shadow-cyan-500/20 transition-all"
-                                            >
-                                                <Download className="w-3.5 h-3.5" /> Download .INO
-                                            </button>
-                                        </div>
-                                    </div>
-
-                                    <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 mb-3 flex items-center justify-between text-xs font-mono">
-                                        <span className="text-slate-400 flex items-center gap-1.5">
-                                            <ShieldCheck className="w-4 h-4 text-emerald-400" /> Auth Token:
-                                        </span>
-                                        <span className="text-emerald-300 font-bold bg-slate-900 px-2 py-0.5 rounded border border-slate-800">
-                                            {deviceToken}
-                                        </span>
-                                    </div>
-
-                                    <div className="bg-[#090D16] border border-slate-900 rounded-xl p-4 font-mono text-[11px] text-cyan-300 max-h-[380px] overflow-y-auto leading-relaxed">
-                                        <pre className="whitespace-pre-wrap">{generatedArduinoCode}</pre>
-                                    </div>
-                                </div>
-
-                                <div className="text-[11px] text-slate-500 bg-slate-950 p-2.5 rounded-xl border border-slate-800 flex items-center gap-2">
-                                    <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />
-                                    <span>Kode di atas dapat langsung disalin ke Arduino IDE tanpa perlu edit manual. Seluruh Device ID dan konfigurasi baudrate sudah terintegrasi secara persis.</span>
-                                </div>
-                            </div>
-
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            {/* TAB CONTENT 5: MACHINE SETTINGS & CALIBRATION */}
-            {activeTab === 'settings' && (
-                <div className="flex-1 p-4 flex flex-col gap-3 overflow-y-auto">
-                    <div className="bg-[#121824] border border-slate-800 rounded-xl p-5 max-w-4xl mx-auto w-full space-y-4">
-                        <div>
-                            <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                                <Sliders className="w-5 h-5 text-cyan-400" /> Machine Calibration & Motor Settings
-                            </h2>
-                            <p className="text-xs text-slate-400">Konfigurasi resolusi stepper motor (steps/mm), batas area kerja, dan kecepatan maksimum sumbu.</p>
-                        </div>
-
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                            <div className="bg-[#090D16] p-3.5 rounded-xl border border-slate-800">
-                                <label className="block text-xs font-bold text-cyan-400 uppercase mb-1.5">Sumbu X (Steps/mm)</label>
-                                <input
-                                    type="number"
-                                    value={machineSettings.stepX}
-                                    onChange={e => setMachineSettings({ ...machineSettings, stepX: Number(e.target.value) })}
-                                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-100"
-                                />
-                            </div>
-
-                            <div className="bg-[#090D16] p-3.5 rounded-xl border border-slate-800">
-                                <label className="block text-xs font-bold text-emerald-400 uppercase mb-1.5">Sumbu Y (Steps/mm)</label>
-                                <input
-                                    type="number"
-                                    value={machineSettings.stepY}
-                                    onChange={e => setMachineSettings({ ...machineSettings, stepY: Number(e.target.value) })}
-                                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-100"
-                                />
-                            </div>
-
-                            <div className="bg-[#090D16] p-3.5 rounded-xl border border-slate-800">
-                                <label className="block text-xs font-bold text-amber-400 uppercase mb-1.5">Sumbu Z (Steps/mm)</label>
-                                <input
-                                    type="number"
-                                    value={machineSettings.stepZ}
-                                    onChange={e => setMachineSettings({ ...machineSettings, stepZ: Number(e.target.value) })}
-                                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-100"
-                                />
-                            </div>
-                        </div>
-
-                        <div className="flex justify-end gap-3 pt-3 border-t border-slate-800">
-                            <button
-                                onClick={() => addLog('Settings saved to EEPROM ($$)', 'sys')}
-                                className="px-5 py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs rounded-lg shadow-md shadow-cyan-500/20"
-                            >
-                                Simpan Parameter ke EEPROM ($$)
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            {/* Modal Add / Edit Custom JavaScript Macro */}
-            {isMacroModalOpen && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
-                    <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-lg shadow-2xl p-6 text-slate-100 space-y-4">
-                        <div className="flex justify-between items-center border-b border-slate-800 pb-3">
-                            <h3 className="text-base font-bold flex items-center gap-2 text-cyan-400">
-                                <Code2 className="w-5 h-5" /> Editor Macro JavaScript MGT-CNC
-                            </h3>
-                            <button onClick={() => setIsMacroModalOpen(false)} className="text-slate-400 hover:text-slate-200">✕</button>
-                        </div>
-
-                        <form onSubmit={handleSaveMacro} className="space-y-4">
-                            <div>
-                                <label className="block text-xs font-semibold text-slate-300 mb-1 uppercase">Nama Tombol Macro</label>
-                                <input
-                                    type="text"
-                                    required
-                                    placeholder="mis. Auto Z-Probe Tool"
-                                    value={newMacroName}
-                                    onChange={e => setNewMacroName(e.target.value)}
-                                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-cyan-500"
-                                />
-                            </div>
-
-                            <div>
-                                <label className="block text-xs font-semibold text-slate-300 mb-1 uppercase">Script Sandbox JavaScript</label>
-                                <textarea
-                                    required
-                                    rows={8}
-                                    value={newMacroCode}
-                                    onChange={e => setNewMacroCode(e.target.value)}
-                                    className="w-full bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs font-mono text-cyan-300 focus:outline-none focus:border-cyan-500 leading-relaxed"
-                                />
-                                <p className="text-[10px] text-slate-500 mt-1">Fungsi yang tersedia: <code>sendGcode(cmd)</code>, <code>logMessage(msg)</code>, <code>delay(ms)</code>, <code>getCoords()</code>.</p>
-                            </div>
-
-                            <div className="flex justify-end gap-2 pt-2">
-                                <button type="button" onClick={() => setIsMacroModalOpen(false)} className="px-4 py-2 text-xs font-semibold bg-slate-800 text-slate-300 rounded-lg">Batal</button>
-                                <button type="submit" className="px-4 py-2 text-xs font-bold bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded-lg shadow-md shadow-cyan-500/20">Simpan Macro</button>
-                            </div>
-                        </form>
-                    </div>
-                </div>
-            )}
-
-            {/* Device Register Wizard Modal */}
-            <DeviceRegisterWizard
-                isOpen={wizardOpen}
-                onClose={() => setWizardOpen(false)}
-                onDeviceRegistered={(dev) => {
-                    setConnectedDevice(d => ({
-                        ...d,
-                        deviceId: dev.deviceId,
-                        machineName: dev.machineName,
-                        machineProfile: dev.machineProfile
-                    }));
-                    addLog(`Device ${dev.deviceId} onboarding complete. Token paired.`, 'sys');
-                }}
-            />
+            {/* DEVICE REGISTER WIZARD MODAL */}
+            <DeviceRegisterWizard isOpen={wizardOpen} onClose={() => setWizardOpen(false)} />
         </div>
     );
 }
